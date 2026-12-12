@@ -21,11 +21,13 @@ An entry is served when BOTH hold:
 
 - ``database.write_generation()`` is unchanged. The write seam bumps it after every
   commit, so a write THIS process makes invalidates exactly, with no per-write-site
-  annotation to forget. The one exception is spelled out at its call site:
-  ``transaction(scope_stats_neutral=True)`` withholds the bump for a statement that
-  provably moves neither a row count nor a ``timestamp`` (the recall-count
-  bookkeeping bump, which would otherwise invalidate the cache on the very recall
-  that filled it — the confidence-on case this cache exists for).
+  annotation to forget. The exception is declared at each call site:
+  ``transaction(scope_stats_neutral=True)`` withholds the bump for a body that
+  provably moves neither a ``memories`` or ``episodes`` row count nor a memory's
+  ``timestamp``. The recall-count bookkeeping bump is one, which would otherwise
+  invalidate the cache on the very recall that filled it — the confidence-on case
+  this cache exists for. The task queue's own commits are another: a store's
+  background work makes them after the store has returned.
 - the entry is younger than ``SCOPE_STATS_TTL_SECONDS``. This is the honest bound on
   a writer OUTSIDE this process (a second server on the same file, an operator's
   sqlite3): such a write is invisible to the generation counter, so it is seen

@@ -96,7 +96,7 @@ class MemoryTaskQueue:
         """
         # bug-042/043: transaction() serialises write+commit on the shared connection
         # so this enqueue cannot flush a concurrent import/merge's partial transaction.
-        async with transaction() as db:
+        async with transaction(scope_stats_neutral=True) as db:
             cursor = await db.execute(
                 "INSERT INTO pending_memory_tasks (task_type, agent_id, payload) VALUES (?, ?, ?)",
                 (task_type, agent_id, json.dumps(payload)),
@@ -427,7 +427,7 @@ class MemoryTaskQueue:
 
     async def _delete_task(self, task_id: int):
         # bug-042/043: transaction() serialises write+commit on the shared connection.
-        async with transaction() as db:
+        async with transaction(scope_stats_neutral=True) as db:
             await db.execute("DELETE FROM pending_memory_tasks WHERE id = ?", (task_id,))
         # The row is gone, so its attribution has nothing left to describe.
         self._forget_session(task_id)
@@ -458,7 +458,7 @@ class MemoryTaskQueue:
         """
         # The queue is one global FIFO, so the tail is read across every agent.
         iso_all = isolation_where(agent_id=None)
-        async with transaction() as db:
+        async with transaction(scope_stats_neutral=True) as db:
             cursor = await db.execute(
                 "UPDATE pending_memory_tasks SET retries = retries + 1, "
                 "id = (SELECT MAX(id) + 1 FROM pending_memory_tasks) WHERE id = ?",
@@ -475,7 +475,7 @@ class MemoryTaskQueue:
 
     async def _increment_retry(self, task_id: int):
         # bug-042/043: transaction() serialises write+commit on the shared connection.
-        async with transaction() as db:
+        async with transaction(scope_stats_neutral=True) as db:
             await db.execute(
                 "UPDATE pending_memory_tasks SET retries = retries + 1 WHERE id = ?",
                 (task_id,),

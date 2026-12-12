@@ -17,6 +17,7 @@ import pytest_asyncio
 from cpersona import acl, batch, config, database, server, session, vector
 from cpersona.dashboard import graph, overall, remote
 from cpersona.database import get_db
+from tests.conftest import FakeEmbeddingClient
 
 TOKEN = "bearer-for-tests"
 PORT = 48778
@@ -304,6 +305,126 @@ async def test_a_tool_called_by_its_name_is_never_a_dry_run(db):
     out = await server.registry._handlers["store"]({"agent_id": AGENT, "content": "written", "dry_run": True})
     assert out["result"] == "stored"
     assert [row["content"] for row in await _rows(db)] == ["written"]
+
+
+# ---- Embedding prefill for a batch of adds
+
+
+class _RecordingEmbeddingClient(FakeEmbeddingClient):
+    """The fake client, with every embed request's shape recorded."""
+
+    def __init__(self, *, fail_multi=False):
+        self.requests: list[list[str]] = []
+        self.fail_multi = fail_multi
+
+    async def embed(self, texts):
+        self.requests.append(list(texts))
+        if self.fail_multi and len(texts) > 1:
+            return None
+        return await super().embed(texts)
+
+    def sent(self) -> set[str]:
+        return {text for request in self.requests for text in request}
+
+
+@pytest.mark.asyncio
+async def test_all_adds_share_one_embedding_request_per_eight_store_window(db, monkeypatch):
+    client = _RecordingEmbeddingClient()
+    monkeypatch.setattr(vector, "_embedding_client", client)
+    ops = [{"op": "add", "content": f"unique batch text {i}"} for i in range(10)]
+    response = await _send(_apps()["local"], _request(*ops))
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert [r.get("result") for r in results] == ["stored"] * 10
+    assert all(r.get("embedded") is True for r in results)
+    assert [len(request) for request in client.requests] == [8, 2], client.requests
+    assert client.requests[0] == [f"unique batch text {i}" for i in range(8)]
+    assert client.requests[1] == ["unique batch text 8", "unique batch text 9"]
+
+
+@pytest.mark.asyncio
+async def test_prefill_sends_only_the_texts_the_write_itself_would_embed(db, monkeypatch):
+    await _seed(db, "held text", "dup-id")
+    client = _RecordingEmbeddingClient()
+    monkeypatch.setattr(vector, "_embedding_client", client)
+    too_much_metadata = {"m": "x" * (config.MAX_METADATA_LENGTH + 10)}
+    response = await _send(
+        _apps()["local"],
+        _request(
+            {"op": "add", "id": "a", "content": "fresh A"},
+            {"op": "add", "content": "held text"},
+            {"op": "add", "id": "dup-id", "content": "SECRET under a held id"},
+            {"op": "add", "content": "fresh A"},
+            {"op": "add", "id": "a", "content": "SECRET under an in-batch id"},
+            {"op": "add", "content": "[Memory from 2026-01-01]"},
+            {"op": "add", "content": "SECRET under too much metadata", "metadata": too_much_metadata},
+            {"op": "add", "content": "fresh E"},
+        ),
+    )
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert [r.get("result") for r in results] == [
+        "stored", "skipped", "skipped", "skipped", "skipped", "rejected", "rejected", "stored"
+    ]
+    assert client.sent() == {"fresh A", "fresh E"}, client.requests
+    rows = await _rows(db)
+    assert [row["content"] for row in rows] == ["held text", "fresh A", "fresh E"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_multi_text_prefill_degrades_to_the_write_each_store_makes(db, monkeypatch):
+    client = _RecordingEmbeddingClient(fail_multi=True)
+    monkeypatch.setattr(vector, "_embedding_client", client)
+    ops = [{"op": "add", "content": f"degraded text {i}"} for i in range(3)]
+    response = await _send(_apps()["local"], _request(*ops))
+    results = response.json()["results"]
+    assert [r.get("result") for r in results] == ["stored"] * 3
+    assert all(r.get("embedded") is True for r in results)
+    assert [len(request) for request in client.requests] == [3, 1, 1, 1], client.requests
+    assert len(await _rows(db)) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_pause_race_never_speculates_past_the_rest_of_one_window(db, monkeypatch):
+    client = _RecordingEmbeddingClient()
+    monkeypatch.setattr(vector, "_embedding_client", client)
+    real_store = server.registry._handlers["store"]
+    armed = {"done": False}
+
+    async def store_then_pause(arguments):
+        answer = await real_store(arguments)
+        if not session.PREVIEW.get() and not armed["done"]:
+            armed["done"] = True
+            await server.do_pause_persistence(ttl_seconds=60)
+        return answer
+
+    monkeypatch.setitem(server.registry._handlers, "store", store_then_pause)
+    ops = [{"op": "add", "content": f"race text {i}"} for i in range(10)]
+    status, body = await server._batch_writes({"agent_id": AGENT, "ops": ops})
+    assert status == 200
+    results = body["results"]
+    assert results[0]["result"] == "stored"
+    assert [r.get("result") for r in results[1:]] == ["skipped"] * 9
+    rows = await _rows(db)
+    assert [row["content"] for row in rows] == ["race text 0"]
+    assert client.sent() == {f"race text {i}" for i in range(8)}, client.requests
+    assert len(client.sent() - {row["content"] for row in rows}) == 7
+
+
+@pytest.mark.asyncio
+async def test_a_batch_with_anything_but_adds_does_not_prefill(db, monkeypatch):
+    row = await _seed(db, "before the edit", "e")
+    client = _RecordingEmbeddingClient()
+    monkeypatch.setattr(vector, "_embedding_client", client)
+    response = await _send(
+        _apps()["local"],
+        _request(
+            {"op": "add", "content": "an added text"},
+            {"op": "update", "memory_id": row, "content": "after the edit"},
+        ),
+    )
+    assert response.status_code == 200, response.text
+    assert [len(request) for request in client.requests] == [1, 1], client.requests
 
 
 # ---- Which server has the route, and who may use it

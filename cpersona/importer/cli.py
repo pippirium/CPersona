@@ -213,7 +213,8 @@ def _remove(args) -> int:
             f"{args.remove} names rows and does not say which source, mode and folder they were written from, "
             "so none of them can be told from another memory under the same id. Nothing was deleted."
         )
-    outcome, left = write.remove(header, list(rows.values()), store, dry_run=args.dry_run)
+    with store:
+        outcome, left = write.remove(header, list(rows.values()), store, dry_run=args.dry_run)
     if not args.dry_run:
         # The file goes on saying what the store holds: the rows that are still there.
         _keep(args.remove, header, left)
@@ -312,9 +313,10 @@ def main(argv: list[str]) -> int:
     written = None
     interrupted = False
     if store is not None:
-        outcome, lines = write.write(
-            run, tree.records, store, previous=previous, unread=unread, contested=tree.contested, dry_run=args.dry_run
-        )
+        with store:
+            outcome, lines = write.write(
+                run, tree.records, store, previous=previous, unread=unread, contested=tree.contested, dry_run=args.dry_run
+            )
         interrupted = outcome.interrupted
         written = {
             **outcome.to_json(),

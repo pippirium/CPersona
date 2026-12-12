@@ -701,8 +701,12 @@ REQUEST_TIMEOUT_SECS = 600.0
 class ServiceStore:
     """``db_path``'s local service, for ``agent_id``'s records.
 
-    Raises :class:`WriteError` when there is no service to write through.
+    Raises :class:`WriteError` when there is no service to write through. The
+    requests share one HTTP client, made by the first and closed by
+    :meth:`close` or at the end of a ``with`` block.
     """
+
+    _http = None
 
     def __init__(self, db_path: str, agent_id: str, environ: dict[str, str] | None = None):
         from cpersona import known_stores
@@ -732,16 +736,18 @@ class ServiceStore:
 
         from cpersona import service
 
+        if self._http is None:
+            # The request goes to this machine; a proxy named in the environment
+            # would otherwise receive the service's token and the records.
+            self._http = httpx.Client(trust_env=False)
+
         def once():
             svc = self._reader.connect()
-            return httpx.request(
+            return self._http.request(
                 method,
                 svc.url.rsplit("/mcp/", 1)[0] + "/api/v1/" + route,
                 headers={"Authorization": f"Bearer {svc.token}"},
                 timeout=REQUEST_TIMEOUT_SECS,
-                # The request goes to this machine; a proxy named in the environment
-                # would otherwise receive the service's token and the records.
-                trust_env=False,
                 **request,
             )
 
@@ -760,6 +766,18 @@ class ServiceStore:
             return response.status_code, response.json()
         except ValueError:
             return response.status_code, None
+
+    def close(self) -> None:
+        """Close the connection to the service. A later request opens another."""
+        if self._http is not None:
+            self._http.close()
+            self._http = None
+
+    def __enter__(self) -> ServiceStore:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def send(self, ops: list[dict], dry_run: bool) -> list[dict]:
         if not ops:

@@ -755,10 +755,19 @@ class _Service(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), _ServiceHandler)
         self.answers = answers
         self.seen: list[dict] = []
+        self.connections = 0
+        self.ended = 0
         self.url = f"http://127.0.0.1:{self.server_address[1]}/mcp/"
 
     def answer(self, request: dict):
         return self.answers(request) if callable(self.answers) else self.answers.pop(0)
+
+    def all_closed(self) -> bool:
+        """Whether every connection made to it has ended, after a moment for the last to end."""
+        deadline = time.monotonic() + 5
+        while self.ended < self.connections and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return self.ended == self.connections
 
     def handle_error(self, request, client_address):
         """A client that stopped waiting, or a request it had no answer for: the test sees either."""
@@ -767,6 +776,13 @@ class _Service(http.server.ThreadingHTTPServer):
 class _ServiceHandler(http.server.BaseHTTPRequestHandler):
     # Keeps a connection open for the next request, as the service's server does.
     protocol_version = "HTTP/1.1"
+
+    def handle(self):
+        self.server.connections += 1
+        try:
+            super().handle()
+        finally:
+            self.server.ended += 1
 
     def _answer(self):
         url = urllib.parse.urlsplit(self.path)
@@ -939,6 +955,58 @@ def test_reading_a_row_asks_the_read_api(monkeypatch, start_service):
         ("GET", "/api/v1/memory", {"id": row_id}) for row_id in ("7", "8", "9", "10")
     ]
     assert {seen["authorization"] for seen in running.seen} == {"Bearer service-token"}
+
+
+@pytest.mark.xfail(strict=True, reason="each request opens a connection of its own")
+def test_a_stores_requests_share_one_connection_and_each_still_finds_the_service(monkeypatch, start_service):
+    def answer(request):
+        if request["method"] == "POST":
+            return 200, {"results": [{"ok": True} for _op in request["json"]["ops"]]}
+        return 200, {"id": int(request["query"]["id"]), "agent_id": AGENT}
+
+    running = start_service(answer)
+    reader = _Reader(running.url)
+    store = _service_store(monkeypatch, reader)
+    for row_id in range(10):
+        assert store.send([{"op": "delete", "memory_id": row_id}], True) == [{"ok": True}]
+        assert store.row(row_id) == {"id": row_id, "agent_id": AGENT}
+    # Found for every request all the same: it may have stopped or been replaced since the last one.
+    assert len(running.seen) == 20 and reader.connects == 20
+    assert running.connections == 1
+
+
+@pytest.mark.xfail(strict=True, reason="a store cannot be closed")
+def test_a_closed_store_leaves_no_connection_open(monkeypatch, start_service):
+    running = start_service(lambda request: (404, {"ok": False, "error": "No memory with that id."}))
+    with _service_store(monkeypatch, _Reader(running.url)) as store:
+        assert store.row(1) is None
+    assert running.connections == 1 and running.all_closed()
+    store.close()
+
+
+def test_a_command_leaves_no_connection_to_the_service_open(monkeypatch, start_service, tmp_path):
+    rows = iter(range(100, 200))
+
+    def answer(request):
+        if request["method"] == "GET":
+            return 503, {"error": "stopping"}
+        return 200, {"results": [{"ok": True, "result": "stored", "id": next(rows)} for _op in request["json"]["ops"]]}
+
+    running = start_service(answer)
+    monkeypatch.setattr(client, "reader_for", lambda db_path, environ=None: _Reader(running.url))
+    # Each store is kept here, so that its connection is closed by the command or not at all.
+    kept, store_for = [], cli._store
+    monkeypatch.setattr(cli, "_store", lambda args: kept.append(store_for(args)) or kept[-1])
+    db, root, out = tmp_path / "store.db", tmp_path / "memory", tmp_path / "run.jsonl"
+    db.write_bytes(b"")
+    root.mkdir()
+    (root / "a.md").write_text(_note("A."), encoding="utf-8")
+    assert cli.main([str(root), "--profile", PROFILE, "--write", "--agent", AGENT, "--db", str(db), "--out", str(out)]) == 0
+    assert running.seen and running.all_closed()
+    # The removal stops at its first request: the service refuses to read the row.
+    assert cli.main(["--remove", str(out), "--agent", AGENT, "--db", str(db)]) == 1
+    assert running.seen[-1]["path"] == "/api/v1/memory" and running.all_closed()
+    assert len(kept) == 2
 
 
 # ---- The choice of operations, on records made by hand

@@ -348,12 +348,14 @@ async def transaction(scope_stats_neutral: bool = False):
 
     ``scope_stats_neutral`` withholds the write-generation bump for a body whose
     statements provably cannot move the per-scope aggregates cpersona.scope_stats
-    caches — i.e. they touch no row count (no INSERT, no DELETE) and no
-    ``timestamp`` column. Default False, because "this write changes nothing that
-    is cached" is a claim about the statements, and the safe answer for an
-    unexamined body is to invalidate. Passing True for a body that does not hold
-    the invariant makes the cache serve numbers the database has moved past, with
-    no error anywhere."""
+    caches — i.e. they insert or delete no ``memories`` or ``episodes`` row, change
+    neither table's ``agent_id``, ``project_id`` or ``channel``, and change no
+    ``memories.timestamp``. Other tables are outside what it reads, so a body that
+    writes only the task queue's rows, or a record's derived nodes and blocks,
+    qualifies. Default False, because "this write changes nothing that is cached"
+    is a claim about the statements, and the safe answer for an unexamined body is
+    to invalidate. Passing True for a body that does not hold the invariant makes
+    the cache serve numbers the database has moved past, with no error anywhere."""
     global _write_generation
     db = await get_db()
     _follow_running_loop()

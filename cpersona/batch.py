@@ -29,11 +29,15 @@ A real batch made only of adds can still pay for one embedding request per row.
 When those rows write local blobs, each window of eight adds is first previewed
 through the same store handlers, and only the texts whose own checks answer
 ``would_store`` are embedded in one request. The window then runs normally, one
-operation at a time. The write results and rows do not change; the explicit
-tradeoff is that a pause or duplicate created concurrently after the preview can
-already have exposed up to the seven not-yet-stored survivors of that window to
-the embedding backend. A failed multi-text request falls back to the single-text
-request each store already makes.
+operation at a time. The write verdicts, operation order, commits and non-vector
+row fields do not change. The embedding bytes are the backend's answer to the
+multi-text request, and the embedding contract does not require them to be
+bitwise identical to one-text requests. The explicit privacy tradeoff is that,
+once that request is made, up to the whole eight-text window can already have
+been exposed even if none of it is ultimately stored: a pause or duplicate can
+be created concurrently, the batch can be cancelled, or the process can stop
+before the writes commit. A failed multi-text request falls back to the
+single-text request each store already makes.
 """
 
 from __future__ import annotations
@@ -49,10 +53,9 @@ from cpersona.utils import sanitize_content_with_flag
 #: sender with more sends another request.
 MAX_OPS = 100
 
-#: Store calls previewed and embedded together. Eight is small enough that the
-#: accepted race bound is seven not-yet-stored texts (a pause or duplicate created
-#: by another actor after the preview), while still removing most of the fixed
-#: cost of one embedding request per store.
+#: Store calls previewed and embedded together. Eight bounds the speculative
+#: exposure of one window once its multi-text request is in flight, while still
+#: removing most of the fixed cost of one embedding request per store.
 PREFILL_WINDOW = 8
 
 #: Consecutive failed multi-text requests after which this batch stops asking for

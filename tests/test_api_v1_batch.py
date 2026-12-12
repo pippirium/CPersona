@@ -7,8 +7,10 @@ other, and that a dry run writes nothing while answering from the write's own
 checks.
 """
 
+import asyncio
 import contextlib
 import json
+import struct
 
 import httpx
 import pytest
@@ -373,6 +375,30 @@ async def test_prefill_sends_only_the_texts_the_write_itself_would_embed(db, mon
 
 
 @pytest.mark.asyncio
+async def test_the_stored_blob_is_the_backend_answer_to_the_multi_text_request(db, monkeypatch):
+    """Batching is not required to be bitwise identical to single-text embedding."""
+
+    class ShapeMarkedEmbeddingClient(_RecordingEmbeddingClient):
+        async def embed(self, texts):
+            vectors = await super().embed(texts)
+            if len(texts) == 1:
+                return vectors
+            return [[float(len(texts)), *vector[1:]] for vector in vectors]
+
+    client = ShapeMarkedEmbeddingClient()
+    monkeypatch.setattr(vector, "_embedding_client", client)
+    response = await _send(
+        _apps()["local"],
+        _request({"op": "add", "content": "shape one"}, {"op": "add", "content": "shape two"}),
+    )
+    assert response.status_code == 200, response.text
+    assert [len(request) for request in client.requests] == [2]
+    blobs = await db.execute_fetchall("SELECT embedding FROM memories WHERE agent_id = ? ORDER BY id", (AGENT,))
+    assert len(blobs) == 2
+    assert [struct.unpack("<f", blob[:4])[0] for (blob,) in blobs] == [2.0, 2.0]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_multi_text_prefill_degrades_to_the_write_each_store_makes(db, monkeypatch):
     client = _RecordingEmbeddingClient(fail_multi=True)
     monkeypatch.setattr(vector, "_embedding_client", client)
@@ -386,30 +412,37 @@ async def test_a_failed_multi_text_prefill_degrades_to_the_write_each_store_make
 
 
 @pytest.mark.asyncio
-async def test_a_pause_race_never_speculates_past_the_rest_of_one_window(db, monkeypatch):
+async def test_a_pause_during_prefill_exposes_at_most_one_whole_window(db, monkeypatch):
+    """The bound is the window itself: the request can be in flight before any write."""
     client = _RecordingEmbeddingClient()
     monkeypatch.setattr(vector, "_embedding_client", client)
-    real_store = server.registry._handlers["store"]
-    armed = {"done": False}
+    multi_started = asyncio.Event()
+    release_multi = asyncio.Event()
+    started = []
+    real_embed = client.embed
 
-    async def store_then_pause(arguments):
-        answer = await real_store(arguments)
-        if not session.PREVIEW.get() and not armed["done"]:
-            armed["done"] = True
-            await server.do_pause_persistence(ttl_seconds=60)
-        return answer
+    async def held_embed(texts):
+        if len(texts) > 1:
+            started.extend(texts)
+            multi_started.set()
+            await release_multi.wait()
+        return await real_embed(texts)
 
-    monkeypatch.setitem(server.registry._handlers, "store", store_then_pause)
+    monkeypatch.setattr(client, "embed", held_embed)
     ops = [{"op": "add", "content": f"race text {i}"} for i in range(10)]
-    status, body = await server._batch_writes({"agent_id": AGENT, "ops": ops})
+    writing = asyncio.create_task(server._batch_writes({"agent_id": AGENT, "ops": ops}))
+    await asyncio.wait_for(multi_started.wait(), 1)
+    await server.do_pause_persistence(ttl_seconds=60)
+    release_multi.set()
+
+    status, body = await writing
     assert status == 200
-    results = body["results"]
-    assert results[0]["result"] == "stored"
-    assert [r.get("result") for r in results[1:]] == ["skipped"] * 9
-    rows = await _rows(db)
-    assert [row["content"] for row in rows] == ["race text 0"]
-    assert client.sent() == {f"race text {i}" for i in range(8)}, client.requests
-    assert len(client.sent() - {row["content"] for row in rows}) == 7
+    assert [r.get("result") for r in body["results"]] == ["skipped"] * 10
+    assert await _rows(db) == []
+    # All eight survivors of the first window were already in the multi-text request.
+    # The second window was previewed after the pause, so none of its texts was sent.
+    assert started == [f"race text {i}" for i in range(8)]
+    assert client.sent() == set(started), client.requests
 
 
 @pytest.mark.asyncio

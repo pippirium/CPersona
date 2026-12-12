@@ -8,8 +8,13 @@ which it must leave, since the command edits and deletes by row.
 
 import asyncio
 import contextlib
+import http.server
 import json
 import os
+import socket
+import threading
+import time
+import urllib.parse
 from pathlib import Path
 
 import httpx
@@ -731,15 +736,104 @@ def test_the_store_is_the_one_named_and_never_a_guess_among_several(tmp_path, mo
 
 # ---- The service the records are sent to
 
+#: Answers of the service below: close the connection without answering, or
+#: answer after the client stopped waiting.
+DROPPED, SLOW = "dropped", "slow"
+
+
+class _Service(http.server.ThreadingHTTPServer):
+    """A service on this machine that keeps what it was sent.
+
+    ``answers`` is the list of its answers in order, or a function from a
+    request to its answer. An answer is ``(status, body)``, the body sent as
+    JSON unless it is bytes, or one of ``DROPPED`` and ``SLOW``.
+    """
+
+    daemon_threads = True
+
+    def __init__(self, answers):
+        super().__init__(("127.0.0.1", 0), _ServiceHandler)
+        self.answers = answers
+        self.seen: list[dict] = []
+        self.url = f"http://127.0.0.1:{self.server_address[1]}/mcp/"
+
+    def answer(self, request: dict):
+        return self.answers(request) if callable(self.answers) else self.answers.pop(0)
+
+    def handle_error(self, request, client_address):
+        """A client that stopped waiting, or a request it had no answer for: the test sees either."""
+
+
+class _ServiceHandler(http.server.BaseHTTPRequestHandler):
+    # Keeps a connection open for the next request, as the service's server does.
+    protocol_version = "HTTP/1.1"
+
+    def _answer(self):
+        url = urllib.parse.urlsplit(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        request = {
+            "method": self.command,
+            "path": url.path,
+            "query": dict(urllib.parse.parse_qsl(url.query)),
+            "authorization": self.headers.get("Authorization"),
+            "json": json.loads(self.rfile.read(length)) if length else None,
+        }
+        self.server.seen.append(request)
+        answer = self.server.answer(request)
+        if answer == DROPPED:
+            self.close_connection = True
+            return
+        if answer == SLOW:
+            time.sleep(1)
+            answer = (200, {})
+        status, body = answer
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = _answer
+
+    def log_message(self, format, *args):
+        pass
+
+
+@pytest.fixture
+def start_service():
+    started: list[_Service] = []
+
+    def start(answers=()) -> _Service:
+        running = _Service(answers if callable(answers) else list(answers))
+        threading.Thread(target=running.serve_forever, args=(0.01,), daemon=True).start()
+        started.append(running)
+        return running
+
+    yield start
+    for running in started:
+        running.shutdown()
+        running.server_close()
+
+
+def _stopped_url() -> str:
+    """The address of a service that has stopped: a port nothing listens on."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{free.getsockname()[1]}/mcp/"
+
 
 class _Reader:
-    def __init__(self, url="http://127.0.0.1:5/mcp/"):
+    """Finds the service at each of ``urls`` in turn, and at the last one after that."""
+
+    def __init__(self, *urls):
         self.connects = 0
-        self.url = url
+        self.urls = urls or (_stopped_url(),)
 
     def connect(self):
+        url = self.urls[min(self.connects, len(self.urls) - 1)]
         self.connects += 1
-        return service.Service("key", self.url, "service-token", 1, False)
+        return service.Service("key", url, "service-token", 1, False)
 
 
 def _service_store(monkeypatch, reader):
@@ -759,69 +853,63 @@ def test_a_store_without_a_known_service_is_not_written_to(monkeypatch):
         write.ServiceStore("/stores/one.db", AGENT)
 
 
-def test_a_request_goes_to_the_stores_service_with_its_token_and_no_proxy(monkeypatch):
-    reader = _Reader()
-    store = _service_store(monkeypatch, reader)
-    seen = []
-
-    def request(method, url, **kwargs):
-        seen.append((method, url, kwargs))
-        return httpx.Response(200, json={"ok": True, "dry_run": True, "results": [{"ok": True}]})
-
-    monkeypatch.setattr(httpx, "request", request)
+def test_a_request_goes_to_the_stores_service_with_its_token_and_no_proxy(monkeypatch, start_service):
+    running = start_service([(200, {"ok": True, "dry_run": True, "results": [{"ok": True}]})])
+    # A proxy the environment names gets neither the service's token nor the records.
+    proxy = start_service()
+    for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, proxy.url.removesuffix("/mcp/"))
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    store = _service_store(monkeypatch, _Reader(running.url))
     assert store.send([{"op": "delete", "memory_id": 1}], True) == [{"ok": True}]
-    ((method, url, kwargs),) = seen
-    assert (method, url) == ("POST", "http://127.0.0.1:5/api/v1/batch")
-    assert kwargs["json"] == {"agent_id": AGENT, "dry_run": True, "ops": [{"op": "delete", "memory_id": 1}]}
-    assert kwargs["headers"] == {"Authorization": "Bearer service-token"}
-    assert kwargs["trust_env"] is False
-    assert store.send([], False) == [] and len(seen) == 1
+    assert running.seen == [
+        {
+            "method": "POST",
+            "path": "/api/v1/batch",
+            "query": {},
+            "authorization": "Bearer service-token",
+            "json": {"agent_id": AGENT, "dry_run": True, "ops": [{"op": "delete", "memory_id": 1}]},
+        }
+    ]
+    assert proxy.seen == []
+    assert store.send([], False) == [] and len(running.seen) == 1
 
 
-@pytest.mark.parametrize("first", [httpx.ConnectError("refused"), httpx.Response(503, json={"stopping": True})])
-def test_a_request_none_of_which_was_run_is_sent_once_more(monkeypatch, first):
-    reader = _Reader()
+@pytest.mark.parametrize("stopped", [True, False])
+def test_a_request_none_of_which_was_run_is_sent_once_more(monkeypatch, start_service, stopped):
+    # The first try finds a service that has stopped, or one that says it is stopping.
+    answers = [] if stopped else [(503, {"stopping": True})]
+    running = start_service([*answers, (200, {"results": [{"ok": True}]})])
+    reader = _Reader(_stopped_url() if stopped else running.url, running.url)
     store = _service_store(monkeypatch, reader)
-    answers = [first, httpx.Response(200, json={"results": [{"ok": True}]})]
-
-    def request(method, url, **kwargs):
-        answer = answers.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    monkeypatch.setattr(httpx, "request", request)
     assert store.send([{"op": "delete", "memory_id": 1}], False) == [{"ok": True}]
     # The service is found again for the second try: the first one's may be gone.
-    assert reader.connects == 2 and answers == []
+    assert reader.connects == 2 and running.answers == []
 
 
 @pytest.mark.parametrize(
-    ("answers", "said"),
+    ("stopped", "answers", "said"),
     [
-        ([httpx.ConnectError("refused"), httpx.ConnectError("refused")], "did not answer"),
-        ([httpx.ReadTimeout("slow")], "did not answer"),
-        ([httpx.Response(503, json={}), httpx.Response(503, json={"error": "stopping"})], "answered 503: stopping"),
-        ([httpx.Response(401, json={"error": "unauthorized"})], "answered 401: unauthorized"),
-        ([httpx.Response(200, json={"results": []})], "answered 200: not as the write route answers"),
-        ([httpx.Response(200, content=b"<html>")], "answered 200: not as the write route answers"),
+        (True, [], "did not answer"),
+        (False, [SLOW], "did not answer"),
+        (False, [DROPPED], "did not answer"),
+        (False, [(503, {}), (503, {"error": "stopping"})], "answered 503: stopping"),
+        (False, [(401, {"error": "unauthorized"})], "answered 401: unauthorized"),
+        (False, [(200, {"results": []})], "answered 200: not as the write route answers"),
+        (False, [(200, b"<html>")], "answered 200: not as the write route answers"),
     ],
 )
-def test_an_answer_that_is_not_the_routes_stops_the_run(monkeypatch, answers, said):
-    store = _service_store(monkeypatch, _Reader())
-    left = list(answers)
-
-    def request(method, url, **kwargs):
-        answer = left.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
-
-    monkeypatch.setattr(httpx, "request", request)
+def test_an_answer_that_is_not_the_routes_stops_the_run(monkeypatch, start_service, stopped, answers, said):
+    monkeypatch.setattr(write, "REQUEST_TIMEOUT_SECS", 0.2)
+    running = start_service(answers)
+    reader = _Reader(_stopped_url() if stopped else running.url)
+    store = _service_store(monkeypatch, reader)
     with pytest.raises(write.WriteError, match=said):
         store.send([{"op": "delete", "memory_id": 1}], False)
     # A request that may have been run is not sent again.
-    assert left == []
+    assert running.answers == [] and len(running.seen) == len(answers)
+    assert reader.connects == (2 if stopped else len(answers))
 
 
 def test_a_service_that_cannot_be_started_stops_the_run(monkeypatch):
@@ -834,26 +922,23 @@ def test_a_service_that_cannot_be_started_stops_the_run(monkeypatch):
         store.send([{"op": "delete", "memory_id": 1}], False)
 
 
-def test_reading_a_row_asks_the_read_api(monkeypatch):
-    store = _service_store(monkeypatch, _Reader())
+def test_reading_a_row_asks_the_read_api(monkeypatch, start_service):
     answers = {
-        7: httpx.Response(200, json={"id": 7, "agent_id": AGENT, "content": "mine"}),
-        8: httpx.Response(200, json={"id": 8, "agent_id": "other", "content": "theirs"}),
-        9: httpx.Response(404, json={"ok": False, "error": "No memory with that id."}),
-        10: httpx.Response(403, json={"ok": False, "error": "This client has no grants."}),
+        "7": (200, {"id": 7, "agent_id": AGENT, "content": "mine"}),
+        "8": (200, {"id": 8, "agent_id": "other", "content": "theirs"}),
+        "9": (404, {"ok": False, "error": "No memory with that id."}),
+        "10": (403, {"ok": False, "error": "This client has no grants."}),
     }
-    seen = []
-
-    def request(method, url, **kwargs):
-        seen.append((method, url))
-        return answers[kwargs["params"]["id"]]
-
-    monkeypatch.setattr(httpx, "request", request)
+    running = start_service(lambda request: answers[request["query"]["id"]])
+    store = _service_store(monkeypatch, _Reader(running.url))
     assert store.row(7) == {"id": 7, "agent_id": AGENT, "content": "mine"}
     assert store.row(8) is None and store.row(9) is None
     with pytest.raises(write.WriteError, match="answered 403: This client has no grants"):
         store.row(10)
-    assert set(seen) == {("GET", "http://127.0.0.1:5/api/v1/memory")}
+    assert [(seen["method"], seen["path"], seen["query"]) for seen in running.seen] == [
+        ("GET", "/api/v1/memory", {"id": row_id}) for row_id in ("7", "8", "9", "10")
+    ]
+    assert {seen["authorization"] for seen in running.seen} == {"Bearer service-token"}
 
 
 # ---- The choice of operations, on records made by hand
@@ -1280,13 +1365,13 @@ async def test_a_request_the_service_finds_too_long_is_halved_and_one_record_alo
 @pytest.mark.parametrize(
     ("answer", "said"),
     [
-        (httpx.Response(413, json={"error": "payload_too_large"}), "longer than the store's service takes"),
-        (httpx.Response(400, json={"ok": False, "error": "ops[0]: id is too long; nothing was run"}), "id is too long"),
+        ((413, {"error": "payload_too_large"}), "longer than the store's service takes"),
+        ((400, {"ok": False, "error": "ops[0]: id is too long; nothing was run"}), "id is too long"),
     ],
 )
-def test_a_request_refused_before_any_of_it_ran_is_told_apart(monkeypatch, answer, said):
-    store = _service_store(monkeypatch, _Reader())
-    monkeypatch.setattr(httpx, "request", lambda method, url, **kwargs: answer)
+def test_a_request_refused_before_any_of_it_ran_is_told_apart(monkeypatch, start_service, answer, said):
+    running = start_service([answer])
+    store = _service_store(monkeypatch, _Reader(running.url))
     with pytest.raises(write.NotRun, match=said):
         store.send([{"op": "delete", "memory_id": 1}], False)
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import sqlite3
 import tempfile
 
 import pytest
@@ -319,13 +320,19 @@ LIKE_CAP = 256  # the longest term the LIKE fallback matches
 
 
 class _Statements:
-    """A database double that answers every statement with no row and keeps them."""
+    """A database double that answers every statement with no row and keeps them.
 
-    def __init__(self):
+    With ``fail_match`` a MATCH raises as an absent index does, so the arm falls back.
+    """
+
+    def __init__(self, fail_match=False):
         self.seen: list[tuple[str, tuple]] = []
+        self.fail_match = fail_match
 
     async def execute_fetchall(self, sql, params=()):
         self.seen.append((sql, tuple(params)))
+        if self.fail_match and " MATCH ?" in sql:
+            raise sqlite3.OperationalError("no such table: memories_fts")
         return []
 
     def matched(self) -> list[str]:
@@ -394,12 +401,12 @@ async def test_bug_969_a_long_query_still_finds_what_its_first_phrases_hold(clea
 # bug-987: the LIKE fallback's pattern is bounded by a constant
 # --------------------------------------------------------------------------
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fts", [True, False], ids=["fts-found-nothing", "fts-off"])
+@pytest.mark.parametrize("fts", [True, False], ids=["fts-unavailable", "fts-off"])
 @pytest.mark.parametrize("length", [LIKE_CAP - 1, LIKE_CAP, LIKE_CAP + 1])
 async def test_bug_987_the_like_fallback_matches_terms_up_to_the_cap(monkeypatch, fts, length):
     monkeypatch.setattr(mh, "FTS_ENABLED", fts)
     query = "a" * (length - 1) + "b"
-    db = _Statements()
+    db = _Statements(fail_match=fts)
     await mh._search_memories_keyword(db, AGENT, query, 10)
     patterns = db.like_patterns()
     if length <= LIKE_CAP:

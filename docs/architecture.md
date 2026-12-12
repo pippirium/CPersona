@@ -95,7 +95,9 @@ and FTS5 over episodes.
 A **keyword (`LIKE`) pass is not a fourth retriever.** It sits inside the
 memories channel as a fallback, and runs only when FTS is disabled or its
 `MATCH` returns nothing. It never merges alongside the FTS memories retriever
-— it stands in for it.
+— it stands in for it. The `LIKE` pass is also skipped when a `MATCH` built
+from the query alone runs and finds nothing. Every phrase of that `MATCH` is
+part of the query, so a row that holds the query would have matched.
 
 The keyword work one query can ask for is bounded, because the query is the
 caller's and every recall's lexical arms share one connection. The full-text

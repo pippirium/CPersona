@@ -4856,7 +4856,8 @@ async def do_archive_episode(
     # do_store refuses with result:'rejected'. Refusing here (rather than letting
     # _prepare_episode_row raise) keeps the bug-006 response shape: the drain in
     # tasks.py still depends on that ValueError, so the guard lives in both.
-    if not (_sanitize_content(summary) if isinstance(summary, str) else ""):
+    stored_summary = _sanitize_content(summary) if isinstance(summary, str) else ""
+    if not stored_summary:
         # No server-side synthesis exists to fill this in, so an empty summary
         # cannot produce a stored episode. Return an explicit failure rather
         # than {ok:true, episode_id:None}, which read as success while writing
@@ -4923,27 +4924,44 @@ async def do_archive_episode(
                 ),
             }
 
-    row = await _prepare_episode_row(
-        agent_id, history, summary, keywords, resolved, project_id, channel
-    )
+    # Overflow tree (§3), asked alongside the embedding as do_store asks it, so the
+    # archive waits for the slower of the two requests instead of their sum.
+    # stored_summary is what _prepare_episode_row writes as row[2] (the same
+    # sanitize), so the nodes span the text that lands. The probe never raises, so
+    # a result nobody collects (a raise out of the insert) leaves nothing to log.
+    window_probe = asyncio.ensure_future(nodes.runs_past_window(stored_summary)) if nodes.building_enabled() else None
 
-    # bug-042/043: transaction() serialises INSERT+commit behind the shared write
-    # lock so the background queue drain's episode commit cannot flush — or be
-    # flushed by — a concurrent import/merge's partial transaction on the shared
-    # connection.
-    async with transaction() as db:
-        episode_id = await _insert_episode_row(db, row)
-    # row[2] is the stored (capped) summary — index the text that actually landed,
-    # not the caller's original, so the remote vector and the row agree (C12).
-    await vector.remote_index_upsert(
-        agent_id, [{"id": f"ep:{episode_id}", "text": row[2]}]
-    )
+    try:
+        row = await _prepare_episode_row(
+            agent_id, history, summary, keywords, resolved, project_id, channel
+        )
+
+        # bug-042/043: transaction() serialises INSERT+commit behind the shared write
+        # lock so the background queue drain's episode commit cannot flush — or be
+        # flushed by — a concurrent import/merge's partial transaction on the shared
+        # connection.
+        async with transaction() as db:
+            episode_id = await _insert_episode_row(db, row)
+        # row[2] is the stored (capped) summary — index the text that actually landed,
+        # not the caller's original, so the remote vector and the row agree (C12).
+        await vector.remote_index_upsert(
+            agent_id, [{"id": f"ep:{episode_id}", "text": row[2]}]
+        )
+    except BaseException:
+        # The probe has a reader only when the write reaches the queueing below. An
+        # abandoned write — cancellation included — settles it instead of leaving a
+        # token request, its connection and the whole summary alive for nobody.
+        if window_probe is not None:
+            window_probe.cancel()
+            try:
+                await window_probe
+            except BaseException:  # noqa: BLE001 - the write's own error is the one to raise
+                pass
+        raise
     result = {"ok": True, "episode_id": episode_id}
     if future_timestamp and future_mode == "warn":
         result["timestamp_ahead_of_clock"] = future_timestamp
-    # Overflow tree (§3). Measured on row[2] for the same reason as the index push:
-    # the stored summary is the text the nodes will span.
-    if await nodes.runs_past_window(row[2]):
+    if window_probe is not None and await window_probe:
         queued = await nodes.queue_build("ep", episode_id, agent_id, key)
         if queued:
             result["nodes"] = queued

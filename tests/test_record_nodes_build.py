@@ -9,6 +9,9 @@ real ``MemoryTaskQueue`` that is never started: each test drains it by hand, so 
 moment nodes appear is the moment the test chose.
 """
 
+import asyncio
+import gc
+import json
 import os
 import re
 import tempfile
@@ -291,6 +294,171 @@ async def test_a_long_episode_is_queued_and_built(windowed):
         assert result["nodes"] == {"status": "queued"}
         await tmp.drain()
         _assert_partition(await tmp.nodes_of("ep", result["episode_id"]), summary)
+
+
+#: Long enough for two requests in flight together to meet on a slow runner, short
+#: enough that requests made one after the other fail the test quickly.
+RENDEZVOUS_S = 3.0
+
+
+def _rendezvous(monkeypatch, client):
+    """Make the client's embed and count_tokens each wait for the other to start.
+
+    Requests in flight together both proceed. Requests made one after the other
+    leave the first one waiting for a request that has not begun, and it raises on
+    the timeout.
+    """
+    started = {"embed": asyncio.Event(), "count_tokens": asyncio.Event()}
+
+    def wrap(name, other):
+        real = getattr(client, name)
+
+        async def met(texts):
+            started[name].set()
+            await asyncio.wait_for(started[other].wait(), RENDEZVOUS_S)
+            return await real(texts)
+
+        monkeypatch.setattr(client, name, met)
+
+    wrap("embed", "count_tokens")
+    wrap("count_tokens", "embed")
+
+
+async def _episode(episode_id):
+    db = await database.get_db()
+    return await db.execute_fetchall(
+        "SELECT summary, embedding IS NOT NULL FROM episodes WHERE id = ?", (episode_id,)
+    )
+
+
+async def _node_builds(tmp):
+    return [json.loads(payload) for task_type, payload in await tmp.pending() if task_type == nodes.TASK_TYPE]
+
+
+@pytest.mark.asyncio
+async def test_an_episode_asks_for_its_token_report_while_it_is_embedded(windowed, monkeypatch):
+    """The archive waits for the slower of the two requests, not their sum, as a store does."""
+    summary = _TEXTS["japanese"]
+    async with _TempDB():
+        _rendezvous(monkeypatch, windowed)
+        result = await memory_handlers.do_archive_episode(AGENT, [], summary=summary)
+        assert result["nodes"] == {"status": "queued"}
+        [(stored, has_vector)] = await _episode(result["episode_id"])
+        assert stored == summary
+        # In line, the embedding waits out the rendezvous and fails, so the episode
+        # is stored without its vector.
+        assert has_vector, "the embedding waited for a token report that had not started"
+
+
+@pytest.mark.asyncio
+async def test_an_episode_asks_for_one_token_report_on_the_text_it_stores(windowed, monkeypatch):
+    asked = []
+    real_count = windowed.count_tokens
+
+    async def recording_count_tokens(texts):
+        asked.append(texts)
+        return await real_count(texts)
+
+    monkeypatch.setattr(windowed, "count_tokens", recording_count_tokens)
+    async with _TempDB():
+        result = await memory_handlers.do_archive_episode(AGENT, [], summary=f"  {LONG}\n")
+        assert result["nodes"] == {"status": "queued"}
+        assert await _episode(result["episode_id"]) == [(LONG, 1)]
+        assert asked == [[LONG]]
+
+
+@pytest.mark.asyncio
+async def test_an_episode_whose_embedding_fails_is_stored_without_a_vector_and_still_queued(windowed, monkeypatch):
+    async def refuse(texts):
+        raise RuntimeError("embedding backend down")
+
+    monkeypatch.setattr(windowed, "embed", refuse)
+    summary = _TEXTS["japanese"]
+    async with _TempDB() as tmp:
+        result = await memory_handlers.do_archive_episode(AGENT, [], summary=summary)
+        assert result["ok"] is True
+        assert result["nodes"] == {"status": "queued"}
+        assert await _episode(result["episode_id"]) == [(summary, 0)]
+        assert await _node_builds(tmp) == [{"kind": "ep", "id": result["episode_id"]}]
+
+
+@pytest.mark.asyncio
+async def test_an_episode_whose_token_report_fails_is_stored_and_queues_no_nodes(windowed, monkeypatch):
+    async def refuse(texts):
+        raise RuntimeError("token report down")
+
+    monkeypatch.setattr(windowed, "count_tokens", refuse)
+    summary = _TEXTS["japanese"]
+    async with _TempDB() as tmp:
+        result = await memory_handlers.do_archive_episode(AGENT, [], summary=summary)
+        assert result["ok"] is True
+        assert "nodes" not in result
+        assert await _episode(result["episode_id"]) == [(summary, 1)]
+        assert await _node_builds(tmp) == []
+
+
+@pytest.mark.asyncio
+async def test_cancelling_an_archive_cancels_the_token_probe_it_started(windowed, monkeypatch):
+    """A speculative report has a reader only when the archive reaches its queueing."""
+    embed_started = asyncio.Event()
+    count_started = asyncio.Event()
+    count_cancelled = asyncio.Event()
+    probe_task = None
+
+    async def slow_embed(texts):
+        embed_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("the cancelled embed returned")
+
+    async def slow_count_tokens(texts):
+        nonlocal probe_task
+        probe_task = asyncio.current_task()
+        count_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            count_cancelled.set()
+            raise
+        raise AssertionError("the cancelled token probe returned")
+
+    monkeypatch.setattr(windowed, "embed", slow_embed)
+    monkeypatch.setattr(windowed, "count_tokens", slow_count_tokens)
+    async with _TempDB() as tmp:
+        archive = asyncio.create_task(memory_handlers.do_archive_episode(AGENT, [], summary=_TEXTS["japanese"]))
+        await asyncio.wait_for(embed_started.wait(), RENDEZVOUS_S)
+        await asyncio.wait_for(count_started.wait(), RENDEZVOUS_S)
+
+        archive.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await archive
+
+        assert count_cancelled.is_set()
+        assert probe_task is not None and probe_task.cancelled()
+        db = await database.get_db()
+        assert await db.execute_fetchall("SELECT COUNT(*) FROM episodes") == [(0,)]
+        assert await _node_builds(tmp) == []
+
+
+@pytest.mark.asyncio
+async def test_an_episode_whose_insert_fails_raises_and_leaves_nothing_behind(windowed, monkeypatch, caplog):
+    async def refuse(db, row):
+        raise RuntimeError("injected insert fault")
+
+    monkeypatch.setattr(memory_handlers, "_insert_episode_row", refuse)
+    async with _TempDB() as tmp:
+        with pytest.raises(RuntimeError):
+            await memory_handlers.do_archive_episode(AGENT, [], summary=_TEXTS["japanese"])
+        # Let whatever the failed archive started finish and be collected: a task
+        # whose outcome nobody reads is reported by asyncio only then.
+        left = asyncio.all_tasks() - {asyncio.current_task()}
+        if left:
+            await asyncio.wait(left, timeout=RENDEZVOUS_S)
+        del left
+        gc.collect()
+        db = await database.get_db()
+        assert await db.execute_fetchall("SELECT COUNT(*) FROM episodes") == [(0,)]
+        assert await _node_builds(tmp) == []
+        assert [r.getMessage() for r in caplog.records if r.name == "asyncio"] == []
 
 
 @pytest.mark.asyncio

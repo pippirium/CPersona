@@ -1481,6 +1481,37 @@ def _window_view(index, from_index, from_tail):
     return index.embeddings[start:start + len(from_index)]
 
 
+def _window_rows_view(index, from_index, index_slots, lo: int, hi: int):
+    """Output slots `[lo, hi)` as a slice of the mapped file, or None.
+
+    A chunk can be a slice when every one of its output slots is an index row
+    and those rows are contiguous in the file. The slice then holds exactly the
+    bytes the copier would have built, in the same shape, so scoring it cannot
+    change the answer. A tail row in the chunk, or a gap left by axis filtering
+    or a changed row, makes that untrue.
+    """
+    import numpy as np
+
+    positions = np.asarray(from_index, dtype=np.int64)
+    slots = np.asarray(index_slots, dtype=np.int64)
+    first, last = (int(i) for i in np.searchsorted(slots, [lo, hi]))
+    if last - first != hi - lo:
+        return None
+    segment = positions[first:last]
+    if not _is_ascending_run(segment):
+        return None
+    start = int(segment[0])
+    return index.embeddings[start:start + len(segment)]
+
+
+def _window_rows_or_view(index, from_index, index_slots, from_tail, lo: int, hi: int, query_dim: int):
+    """A chunk as a file slice when exact, otherwise the copier's matrix."""
+    view = _window_rows_view(index, from_index, index_slots, lo, hi)
+    if view is not None:
+        return view
+    return _window_rows(index, from_index, index_slots, from_tail, lo, hi, query_dim)
+
+
 def _window_rows(index, from_index, index_slots, from_tail, lo: int, hi: int, query_dim: int):
     """Output slots `[lo, hi)` of a copied window, as one matrix of `hi - lo` rows.
 
@@ -1551,6 +1582,10 @@ def _score_merged_window(index, positions, tail, scan_limit: int, query_dim: int
     )
     if not merged_ids:
         return [], np.empty(0, dtype=np.float32)
+    # Convert the two selection arrays once. Without this, every chunk's copier or
+    # slice test converts the same scan-window lists again.
+    from_index = np.asarray(from_index, dtype=np.int64)
+    index_slots = np.asarray(index_slots, dtype=np.int64)
     view = _window_view(index, from_index, from_tail)
     if view is not None:
         return merged_ids, _cosine_matrix(query_vec, view)
@@ -1559,11 +1594,120 @@ def _score_merged_window(index, positions, tail, scan_limit: int, query_dim: int
     scores = [
         _cosine_matrix(
             query_vec,
-            _window_rows(index, from_index, index_slots, from_tail, lo, hi, query_dim),
+            _window_rows_or_view(index, from_index, index_slots, from_tail, lo, hi, query_dim),
         )
         for lo, hi in _scan_chunk_bounds(len(merged_ids), chunk_rows)
     ]
     return merged_ids, np.concatenate(scores)
+
+
+def _fixed19_key_parts(byte_rows):
+    """Three big-endian uint64 lanes per fixed-width 19-byte row, in byte order.
+
+    The lanes exist only so numpy can compare the rows as integers. Every row is
+    exactly 19 bytes long before it reaches here, and the same zero padding is
+    appended to all of them, so the padding cannot change their order.
+    """
+    import numpy as np
+
+    padded = np.zeros((len(byte_rows), 24), dtype=np.uint8)
+    padded[:, :19] = byte_rows
+    return tuple(
+        np.ascontiguousarray(padded[:, start:start + 8]).view(">u8").ravel()
+        for start in (0, 8, 16)
+    )
+
+
+def _tail_merge_keys(byte_rows, rowids):
+    """The merge's descending key as an ascending structured key numpy can search.
+
+    Bitwise-complementing each fixed-width created_at lane reverses its ordering
+    exactly, so `created_at DESC` becomes ascending in the complemented lanes.
+    `id ASC` is already ascending. ids are signed because SQLite rowids are.
+    """
+    import numpy as np
+
+    key_type = np.dtype([
+        ("created0", np.uint64), ("created1", np.uint64), ("created2", np.uint64), ("rowid", np.int64)
+    ])
+    parts = _fixed19_key_parts(byte_rows)
+    keys = np.empty(len(rowids), dtype=key_type)
+    keys["created0"] = ~parts[0]
+    keys["created1"] = ~parts[1]
+    keys["created2"] = ~parts[2]
+    keys["rowid"] = rowids
+    return keys
+
+
+def _tail_merge_slots(index, positions, tail, scan_limit: int, *, scan_offset: int = 0):
+    """`_interleave_index_and_tail`'s answer, computed by key lookup, or None.
+
+    None means the shipped walk must be used. That is the answer for a tail
+    timestamp whose UTF-8 is not exactly the index's 19-byte width: padding or
+    truncating it to the width would not be the walk's byte comparison. The
+    integer lanes below compare every one of the 19 bytes, so a NUL, a trailing
+    space or a high bit inside an exactly-sized timestamp is still on the fast
+    path.
+
+    The index's positions and the tail are each already in scan order. For every
+    tail row the shortcut counts the index rows ahead of it with one
+    `searchsorted`, then lays out the merged slots as arrays rather than one
+    Python tuple comparison per output row. It changes only how the same merge
+    is computed; every byte of the comparison is the walk's.
+    """
+    import numpy as np
+
+    if not tail or vector_index.CREATED_AT_WIDTH != 19:
+        return None
+    encoded = []
+    for row in tail:
+        stamp = row[1].encode("utf-8", "replace")
+        if len(stamp) != vector_index.CREATED_AT_WIDTH:
+            return None
+        encoded.append(stamp)
+
+    pos = np.asarray(positions, dtype=np.int64)
+    index_ids = index.ids[pos].astype(np.int64, copy=False)
+    tail_ids = np.array([int(row[0]) for row in tail], dtype=np.int64)
+    index_keys = _tail_merge_keys(index.created_at[pos].reshape(-1, 1).view(np.uint8), index_ids)
+    tail_matrix = np.frombuffer(b"".join(encoded), dtype=np.uint8).reshape(
+        len(encoded), vector_index.CREATED_AT_WIDTH
+    )
+    tail_keys = _tail_merge_keys(tail_matrix, tail_ids)
+
+    # side='left' counts keys strictly before the tail key. An exactly equal key
+    # (possible only for a duplicated rowid, which the disjoint runs do not have)
+    # therefore puts the tail row first, exactly as the walk's strict `>` does.
+    before = np.searchsorted(index_keys, tail_keys, side="left").astype(np.int64, copy=False)
+    if len(before) > 1 and bool((before[1:] < before[:-1]).any()):
+        return None  # the tail was not in scan order; the walk owns that input
+    tail_slots = before + np.arange(len(tail), dtype=np.int64)
+
+    total = len(pos) + len(tail)
+    is_tail = np.zeros(total, dtype=bool)
+    is_tail[tail_slots] = True
+    index_output = np.flatnonzero(~is_tail)
+    tail_at = np.full(total, -1, dtype=np.int64)
+    tail_at[tail_slots] = np.arange(len(tail), dtype=np.int64)
+    index_at = np.full(total, -1, dtype=np.int64)
+    index_at[index_output] = np.arange(len(pos), dtype=np.int64)
+
+    stop = min(scan_offset + scan_limit, total)
+    out = np.arange(scan_offset, stop, dtype=np.int64)
+    out_is_tail = is_tail[out]
+    ordinals = np.where(out_is_tail, tail_at[out], index_at[out])
+    source_ordinals = np.where(out_is_tail, len(pos) + ordinals, ordinals)
+    merged_ids = np.concatenate((index_ids, tail_ids))[source_ordinals].tolist()
+
+    index_ordinals = ordinals[~out_is_tail]
+    from_index = pos[index_ordinals].astype(np.int64, copy=False).tolist()
+    index_slots = np.flatnonzero(~out_is_tail).tolist()
+    tail_ordinals = ordinals[out_is_tail]
+    from_tail = [
+        (int(slot), tail[int(ordinal)][2])
+        for slot, ordinal in zip(np.flatnonzero(out_is_tail), tail_ordinals)
+    ]
+    return merged_ids, from_index, index_slots, from_tail
 
 
 def _interleave_index_and_tail(index, positions, tail, scan_limit: int, *, scan_offset: int = 0):
@@ -1582,6 +1726,10 @@ def _interleave_index_and_tail(index, positions, tail, scan_limit: int, *, scan_
     so no skipped row reaches the matrix. At the default of 0 the loop consumes
     and appends in lockstep, which is what it did before this parameter existed.
     """
+    vectorised = _tail_merge_slots(index, positions, tail, scan_limit, scan_offset=scan_offset)
+    if vectorised is not None:
+        return vectorised
+
     created = index.created_at
     ids_arr = index.ids
 

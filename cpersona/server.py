@@ -49,6 +49,7 @@ from cpersona import block_index
 from cpersona import blocks
 from cpersona import excerpts
 from cpersona import folders as folders_module
+from cpersona import memory_handlers
 from cpersona.dashboard import api as dashboard_api
 from cpersona.dashboard import embedded as dashboard_embedded
 from cpersona.dashboard import remote as dashboard_remote
@@ -3623,7 +3624,13 @@ async def _tool_call(name: str, arguments: dict) -> dict:
 
 async def _batch_writes(payload) -> tuple[int, dict]:
     """The versioned API's write route (cpersona/batch.py), run by this server's tools."""
-    return await batch.run(payload, refusal=_tool_schema_refusal, call=_tool_call)
+    embedding_client = vector._embedding_client
+    if not (
+        embedding_client
+        and local_blobs_stored(memory_handlers.VECTOR_SEARCH_MODE, memory_handlers.STORE_BLOB)
+    ):
+        embedding_client = None
+    return await batch.run(payload, refusal=_tool_schema_refusal, call=_tool_call, embedding_client=embedding_client)
 
 
 _OP_PROPERTY = {"type": "string", "description": "The operation to run, by name."}

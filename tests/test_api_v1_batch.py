@@ -14,7 +14,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from cpersona import acl, batch, config, database, server, session, vector
+from cpersona import acl, batch, config, database, embedding_prefill, memory_handlers, server, session, vector
 from cpersona.dashboard import graph, overall, remote
 from cpersona.database import get_db
 from tests.conftest import FakeEmbeddingClient
@@ -340,6 +340,7 @@ async def test_all_adds_share_one_embedding_request_per_eight_store_window(db, m
     assert [len(request) for request in client.requests] == [8, 2], client.requests
     assert client.requests[0] == [f"unique batch text {i}" for i in range(8)]
     assert client.requests[1] == ["unique batch text 8", "unique batch text 9"]
+    assert embedding_prefill.PREFILLED.get() is None
 
 
 @pytest.mark.asyncio
@@ -375,13 +376,13 @@ async def test_prefill_sends_only_the_texts_the_write_itself_would_embed(db, mon
 async def test_a_failed_multi_text_prefill_degrades_to_the_write_each_store_makes(db, monkeypatch):
     client = _RecordingEmbeddingClient(fail_multi=True)
     monkeypatch.setattr(vector, "_embedding_client", client)
-    ops = [{"op": "add", "content": f"degraded text {i}"} for i in range(3)]
+    ops = [{"op": "add", "content": f"degraded text {i}"} for i in range(20)]
     response = await _send(_apps()["local"], _request(*ops))
     results = response.json()["results"]
-    assert [r.get("result") for r in results] == ["stored"] * 3
+    assert [r.get("result") for r in results] == ["stored"] * 20
     assert all(r.get("embedded") is True for r in results)
-    assert [len(request) for request in client.requests] == [3, 1, 1, 1], client.requests
-    assert len(await _rows(db)) == 3
+    assert [len(request) for request in client.requests] == [8] + [1] * 8 + [8] + [1] * 8 + [1] * 4, client.requests
+    assert len(await _rows(db)) == 20
 
 
 @pytest.mark.asyncio
@@ -409,6 +410,21 @@ async def test_a_pause_race_never_speculates_past_the_rest_of_one_window(db, mon
     assert [row["content"] for row in rows] == ["race text 0"]
     assert client.sent() == {f"race text {i}" for i in range(8)}, client.requests
     assert len(client.sent() - {row["content"] for row in rows}) == 7
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_stores_no_local_blob_is_not_prefilled(db, monkeypatch):
+    client = _RecordingEmbeddingClient()
+    monkeypatch.setattr(vector, "_embedding_client", client)
+    monkeypatch.setattr(memory_handlers, "VECTOR_SEARCH_MODE", "remote")
+    monkeypatch.setattr(memory_handlers, "STORE_BLOB", False)
+    response = await _send(
+        _apps()["local"],
+        _request({"op": "add", "content": "remote only one"}, {"op": "add", "content": "remote only two"}),
+    )
+    assert response.status_code == 200, response.text
+    assert all(r.get("embedded") is False for r in response.json()["results"])
+    assert client.requests == [], client.requests
 
 
 @pytest.mark.asyncio

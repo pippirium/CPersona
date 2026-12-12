@@ -31,6 +31,7 @@ from cpersona import coarse_index
 from cpersona import coarse_notice
 from cpersona import coverage
 from cpersona import cue
+from cpersona import embedding_prefill
 from cpersona import excerpts
 from cpersona import far_seats
 from cpersona import generation
@@ -473,7 +474,11 @@ async def do_store(
     if vector._embedding_client and local_blobs_stored(VECTOR_SEARCH_MODE, STORE_BLOB):
         try:
             label = await generation.record_label()
-            embeddings = await vector._embedding_client.embed([content])
+            prefilled = embedding_prefill.lookup(content)
+            if prefilled is not None:
+                embeddings = [prefilled]
+            else:
+                embeddings = await vector._embedding_client.embed([content])
             if embeddings:
                 embedding_blob = vector.pack_for_storage(embeddings[0])
                 embedding_label = label

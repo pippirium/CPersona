@@ -24,18 +24,45 @@ where the write would start (``session.PREVIEW``), so the answer is the one the
 write's own checks give: whether an added record is new, a duplicate or refused,
 and whether an updated or deleted row is there, the caller's and unlocked. No
 embedding is computed.
+
+A real batch made only of adds can still pay for one embedding request per row.
+When those rows write local blobs, each window of eight adds is first previewed
+through the same store handlers, and only the texts whose own checks answer
+``would_store`` are embedded in one request. The window then runs normally, one
+operation at a time. The write verdicts, operation order, commits and non-vector
+row fields do not change. The embedding bytes are the backend's answer to the
+multi-text request, and the embedding contract does not require them to be
+bitwise identical to one-text requests. The explicit privacy tradeoff is that,
+once that request is made, up to the whole eight-text window can already have
+been exposed even if none of it is ultimately stored: a pause or duplicate can
+be created concurrently, the batch can be cancelled, or the process can stop
+before the writes commit. A failed multi-text request falls back to the
+single-text request each store already makes.
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
+from cpersona import embedding_prefill
 from cpersona import session
+from cpersona.utils import sanitize_content_with_flag
 
 #: The most operations one request carries. Each computes an embedding when it
 #: writes, so a request stays short enough to answer in one HTTP exchange; a
 #: sender with more sends another request.
 MAX_OPS = 100
+
+#: Store calls previewed and embedded together. Eight bounds the speculative
+#: exposure of one window once its multi-text request is in flight, while still
+#: removing most of the fixed cost of one embedding request per store.
+PREFILL_WINDOW = 8
+
+#: Consecutive failed multi-text requests after which this batch stops asking for
+#: them. One failure may be one text the backend refuses; two in a row is treated
+#: as evidence that the backend cannot use the multi-text shape. The next batch
+#: tries again, so a redeployed backend is not remembered as incapable forever.
+PREFILL_FAILURE_LIMIT = 2
 
 #: Operation -> (the tool it runs, the keys it takes besides ``op``, the ones it must carry).
 OPERATIONS: dict[str, tuple[str, frozenset[str], frozenset[str]]] = {
@@ -96,11 +123,64 @@ def _calls(payload) -> tuple[list[tuple[str, dict]] | None, str]:
     return calls, ""
 
 
+async def _prefill_window(window, call, embedding_client) -> tuple[dict[str, object], bool | None]:
+    """Vectors for the adds the write's own preview says would store.
+
+    The preview is not a second set of write rules: each operation runs the same
+    handler it is about to run, with ``session.PREVIEW`` stopping it where the
+    write would start. In-batch duplicates cannot be found by that database
+    probe because the earlier operations have not really written yet, so the
+    sanitised texts and msg_ids seen in this window are tracked here as well.
+    The tracking is deliberately conservative: a clash merely leaves a text out
+    of the prefill, never changes what its operation answers.
+
+    The second return value is whether the multi-text embedding request itself
+    failed, or None when no such request was attempted. Any failure leaves an
+    empty table: the real operations then make the single-text requests they
+    always made, so prefill is a latency optimisation and never a new
+    write-failure mode.
+    """
+    if len(window) < 2:
+        return {}, None
+    survivors: list[str] = []
+    seen_ids: set[str] = set()
+    seen_texts: set[str] = set()
+    previewing = session.PREVIEW.set(True)
+    try:
+        for tool, arguments in window:
+            try:
+                content = sanitize_content_with_flag(arguments.get("content", ""))[0]
+                msg_id = arguments.get("id") or ""
+                clash = bool(msg_id and msg_id in seen_ids) or content in seen_texts
+                if msg_id:
+                    seen_ids.add(msg_id)
+                seen_texts.add(content)
+                if clash:
+                    continue
+                answer = await call(tool, arguments)
+            except Exception:  # noqa: BLE001 - a text prefill cannot use stays with its own operation
+                continue
+            if answer.get("result") == "would_store":
+                survivors.append(content)
+    finally:
+        session.PREVIEW.reset(previewing)
+    if not survivors:
+        return {}, None
+    try:
+        vectors = await embedding_client.embed(survivors)
+    except Exception:  # noqa: BLE001 - fall back to the single request each store already makes
+        return {}, True
+    if not vectors or len(vectors) != len(survivors):
+        return {}, True
+    return dict(zip(survivors, vectors)), False
+
+
 async def run(
     payload,
     *,
     refusal: Callable[[str, dict], str | None],
     call: Callable[[str, dict], Awaitable[dict]],
+    embedding_client=None,
 ) -> tuple[int, dict]:
     """Answer one request: an HTTP status and the JSON body.
 
@@ -108,6 +188,12 @@ async def run(
     arguments, or None; ``call(tool, arguments)`` runs the tool's handler as the
     server holds it. Both are the server's, so this module decides nothing about
     a write that a tool call would not.
+
+    ``embedding_client`` is passed only when the caller has already decided that
+    these stores write local blobs. A request consisting entirely of adds then
+    previews each eight-store window and embeds its survivors together. Anything
+    else — a dry run, an update or delete, or no client — takes the unchanged
+    one-operation-at-a-time path.
     """
     calls, wrong = _calls(payload)
     if calls is None:
@@ -117,15 +203,42 @@ async def run(
         if why is not None:
             return _refused(f"ops[{index}] is not what {tool} takes: {why}")
     dry_run = payload.get("dry_run", False)
-    results = []
-    previewing = session.PREVIEW.set(True) if dry_run else None
-    try:
-        for tool, arguments in calls:
+
+    async def run_calls(to_run):
+        answers = []
+        for tool, arguments in to_run:
             try:
-                results.append(await call(tool, arguments))
+                answers.append(await call(tool, arguments))
             except Exception as error:  # noqa: BLE001 - answered in the operation's place, as a tool call's is
-                results.append({"ok": False, "error": str(error)})
-    finally:
-        if previewing is not None:
-            session.PREVIEW.reset(previewing)
+                answers.append({"ok": False, "error": str(error)})
+        return answers
+
+    prefill = (
+        not dry_run
+        and embedding_client is not None
+        and all(tool == "store" for tool, _ in calls)
+    )
+    if not prefill:
+        previewing = session.PREVIEW.set(True) if dry_run else None
+        try:
+            results = await run_calls(calls)
+        finally:
+            if previewing is not None:
+                session.PREVIEW.reset(previewing)
+        return 200, {"ok": True, "dry_run": dry_run, "results": results}
+
+    results = []
+    prefill_failures = 0
+    for start in range(0, len(calls), PREFILL_WINDOW):
+        window = calls[start:start + PREFILL_WINDOW]
+        table = {}
+        if prefill_failures < PREFILL_FAILURE_LIMIT:
+            table, failed = await _prefill_window(window, call, embedding_client)
+            if failed is not None:
+                prefill_failures = prefill_failures + 1 if failed else 0
+        prefilled = embedding_prefill.PREFILLED.set(table)
+        try:
+            results.extend(await run_calls(window))
+        finally:
+            embedding_prefill.PREFILLED.reset(prefilled)
     return 200, {"ok": True, "dry_run": dry_run, "results": results}

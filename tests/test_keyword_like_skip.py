@@ -54,7 +54,7 @@ class _Recorder:
     """The arm's connection, recording each statement; MATCH can be made to fail."""
 
     def __init__(self, db, fail_match=False):
-        self._db = db
+        self._conn = db
         self._fail_match = fail_match
         self.statements: list[str] = []
 
@@ -62,7 +62,7 @@ class _Recorder:
         self.statements.append(sql)
         if self._fail_match and " MATCH ?" in sql:
             raise sqlite3.OperationalError("no such table: memories_fts")
-        return await self._db.execute_fetchall(sql, params)
+        return await self._conn.execute_fetchall(sql, params)
 
     def like_statements(self) -> int:
         return sum("content LIKE ?" in sql for sql in self.statements)

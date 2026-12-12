@@ -852,14 +852,24 @@ class _Reader:
         return service.Service("key", url, "service-token", 1, False)
 
 
-def _service_store(monkeypatch, reader):
-    monkeypatch.setattr(client, "reader_for", lambda db_path, environ=None: reader)
-    return write.ServiceStore("/stores/one.db", AGENT)
+@pytest.fixture
+def service_store(monkeypatch):
+    """Makes the store of the service ``reader`` finds, and closes it after the test."""
+    made: list[write.ServiceStore] = []
+
+    def make(reader) -> write.ServiceStore:
+        monkeypatch.setattr(client, "reader_for", lambda db_path, environ=None: reader)
+        made.append(write.ServiceStore("/stores/one.db", AGENT))
+        return made[-1]
+
+    yield make
+    for store in made:
+        store.close()
 
 
-def test_a_store_without_a_known_service_is_not_written_to(monkeypatch):
+def test_a_store_without_a_known_service_is_not_written_to(monkeypatch, service_store):
     with pytest.raises(write.WriteError, match="settings that service runs with are not known"):
-        _service_store(monkeypatch, None)
+        service_store(None)
 
     def unusable(db_path, environ=None):
         raise known_stores.UnusableNote("the list is not private")
@@ -869,7 +879,7 @@ def test_a_store_without_a_known_service_is_not_written_to(monkeypatch):
         write.ServiceStore("/stores/one.db", AGENT)
 
 
-def test_a_request_goes_to_the_stores_service_with_its_token_and_no_proxy(monkeypatch, start_service):
+def test_a_request_goes_to_the_stores_service_with_its_token_and_no_proxy(monkeypatch, start_service, service_store):
     running = start_service([(200, {"ok": True, "dry_run": True, "results": [{"ok": True}]})])
     # A proxy the environment names gets neither the service's token nor the records.
     proxy = start_service()
@@ -877,7 +887,7 @@ def test_a_request_goes_to_the_stores_service_with_its_token_and_no_proxy(monkey
         monkeypatch.setenv(name, proxy.url.removesuffix("/mcp/"))
     for name in ("no_proxy", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
-    store = _service_store(monkeypatch, _Reader(running.url))
+    store = service_store(_Reader(running.url))
     assert store.send([{"op": "delete", "memory_id": 1}], True) == [{"ok": True}]
     assert running.seen == [
         {
@@ -893,12 +903,12 @@ def test_a_request_goes_to_the_stores_service_with_its_token_and_no_proxy(monkey
 
 
 @pytest.mark.parametrize("stopped", [True, False])
-def test_a_request_none_of_which_was_run_is_sent_once_more(monkeypatch, start_service, stopped):
+def test_a_request_none_of_which_was_run_is_sent_once_more(start_service, service_store, stopped):
     # The first try finds a service that has stopped, or one that says it is stopping.
     answers = [] if stopped else [(503, {"stopping": True})]
     running = start_service([*answers, (200, {"results": [{"ok": True}]})])
     reader = _Reader(_stopped_url() if stopped else running.url, running.url)
-    store = _service_store(monkeypatch, reader)
+    store = service_store(reader)
     assert store.send([{"op": "delete", "memory_id": 1}], False) == [{"ok": True}]
     # The service is found again for the second try: the first one's may be gone.
     assert reader.connects == 2 and running.answers == []
@@ -916,11 +926,11 @@ def test_a_request_none_of_which_was_run_is_sent_once_more(monkeypatch, start_se
         (False, [(200, b"<html>")], "answered 200: not as the write route answers"),
     ],
 )
-def test_an_answer_that_is_not_the_routes_stops_the_run(monkeypatch, start_service, stopped, answers, said):
+def test_an_answer_that_is_not_the_routes_stops_the_run(monkeypatch, start_service, service_store, stopped, answers, said):
     monkeypatch.setattr(write, "REQUEST_TIMEOUT_SECS", 0.2)
     running = start_service(answers)
     reader = _Reader(_stopped_url() if stopped else running.url)
-    store = _service_store(monkeypatch, reader)
+    store = service_store(reader)
     with pytest.raises(write.WriteError, match=said):
         store.send([{"op": "delete", "memory_id": 1}], False)
     # A request that may have been run is not sent again.
@@ -928,17 +938,17 @@ def test_an_answer_that_is_not_the_routes_stops_the_run(monkeypatch, start_servi
     assert reader.connects == (2 if stopped else len(answers))
 
 
-def test_a_service_that_cannot_be_started_stops_the_run(monkeypatch):
+def test_a_service_that_cannot_be_started_stops_the_run(service_store):
     class Unreachable(_Reader):
         def connect(self):
             raise service.ServiceError("no service directory")
 
-    store = _service_store(monkeypatch, Unreachable())
+    store = service_store(Unreachable())
     with pytest.raises(write.WriteError, match="could not be used: no service directory"):
         store.send([{"op": "delete", "memory_id": 1}], False)
 
 
-def test_reading_a_row_asks_the_read_api(monkeypatch, start_service):
+def test_reading_a_row_asks_the_read_api(start_service, service_store):
     answers = {
         "7": (200, {"id": 7, "agent_id": AGENT, "content": "mine"}),
         "8": (200, {"id": 8, "agent_id": "other", "content": "theirs"}),
@@ -946,7 +956,7 @@ def test_reading_a_row_asks_the_read_api(monkeypatch, start_service):
         "10": (403, {"ok": False, "error": "This client has no grants."}),
     }
     running = start_service(lambda request: answers[request["query"]["id"]])
-    store = _service_store(monkeypatch, _Reader(running.url))
+    store = service_store(_Reader(running.url))
     assert store.row(7) == {"id": 7, "agent_id": AGENT, "content": "mine"}
     assert store.row(8) is None and store.row(9) is None
     with pytest.raises(write.WriteError, match="answered 403: This client has no grants"):
@@ -957,8 +967,7 @@ def test_reading_a_row_asks_the_read_api(monkeypatch, start_service):
     assert {seen["authorization"] for seen in running.seen} == {"Bearer service-token"}
 
 
-@pytest.mark.xfail(strict=True, reason="each request opens a connection of its own")
-def test_a_stores_requests_share_one_connection_and_each_still_finds_the_service(monkeypatch, start_service):
+def test_a_stores_requests_share_one_connection_and_each_still_finds_the_service(start_service, service_store):
     def answer(request):
         if request["method"] == "POST":
             return 200, {"results": [{"ok": True} for _op in request["json"]["ops"]]}
@@ -966,7 +975,7 @@ def test_a_stores_requests_share_one_connection_and_each_still_finds_the_service
 
     running = start_service(answer)
     reader = _Reader(running.url)
-    store = _service_store(monkeypatch, reader)
+    store = service_store(reader)
     for row_id in range(10):
         assert store.send([{"op": "delete", "memory_id": row_id}], True) == [{"ok": True}]
         assert store.row(row_id) == {"id": row_id, "agent_id": AGENT}
@@ -975,10 +984,9 @@ def test_a_stores_requests_share_one_connection_and_each_still_finds_the_service
     assert running.connections == 1
 
 
-@pytest.mark.xfail(strict=True, reason="a store cannot be closed")
-def test_a_closed_store_leaves_no_connection_open(monkeypatch, start_service):
+def test_a_closed_store_leaves_no_connection_open(start_service, service_store):
     running = start_service(lambda request: (404, {"ok": False, "error": "No memory with that id."}))
-    with _service_store(monkeypatch, _Reader(running.url)) as store:
+    with service_store(_Reader(running.url)) as store:
         assert store.row(1) is None
     assert running.connections == 1 and running.all_closed()
     store.close()
@@ -1437,9 +1445,9 @@ async def test_a_request_the_service_finds_too_long_is_halved_and_one_record_alo
         ((400, {"ok": False, "error": "ops[0]: id is too long; nothing was run"}), "id is too long"),
     ],
 )
-def test_a_request_refused_before_any_of_it_ran_is_told_apart(monkeypatch, start_service, answer, said):
+def test_a_request_refused_before_any_of_it_ran_is_told_apart(start_service, service_store, answer, said):
     running = start_service([answer])
-    store = _service_store(monkeypatch, _Reader(running.url))
+    store = service_store(_Reader(running.url))
     with pytest.raises(write.NotRun, match=said):
         store.send([{"op": "delete", "memory_id": 1}], False)
 

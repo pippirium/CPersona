@@ -41,6 +41,7 @@ from cpersona import providers
 from cpersona import scope_stats
 from cpersona import recall_trace
 from cpersona import session
+from cpersona import tool_surface
 from cpersona import update_check
 from cpersona import vector
 from cpersona.session import resolve_session_key
@@ -163,8 +164,10 @@ def _store_rejected(reason: str) -> dict:
 def _key_field_too_long(**fields: object) -> str | None:
     """The refusal for the first key field longer than MAX_KEY_FIELD_LENGTH, else None.
 
-    Shared by store and archive_episode so both name the field and the bound the
-    same way. A value that is not a string is left to the caller's other checks.
+    Shared by store, archive_episode, update_profile, declare_associations,
+    organize_folders and the merge and import targets (bug-1017), so all of them
+    name the field and the bound the same way. A value that is not a string is left
+    to the caller's other checks.
     """
     for name, value in fields.items():
         if isinstance(value, str) and len(value) > MAX_KEY_FIELD_LENGTH:
@@ -190,7 +193,9 @@ def _declared_source_id(source) -> str | None:
     if isinstance(source, str):
         try:
             source = json.loads(source)
-        except ValueError:
+        # A source nested deeper than json.loads can read declares no id, like
+        # any other unreadable one, instead of failing the store (bug-931).
+        except (ValueError, RecursionError):
             return None
     if not isinstance(source, dict):
         return None
@@ -267,12 +272,42 @@ async def _store_dedup_answer(
         # this caller's copy cannot be written beside the other source's.
         # Refused, not skipped: nothing was stored under this source, and a
         # skip would have reported the write as harmlessly done.
-        return _store_rejected(
-            "this content is already stored under a different source id in the "
-            "same agent, project and channel; one copy is kept per bucket, so it "
-            "was not stored for this source"
-        )
+        return _store_rejected(_OTHER_SOURCE_IN_BUCKET)
     return None
+
+
+_OTHER_SOURCE_IN_BUCKET = (
+    "this content is already stored under a different source id in the "
+    "same agent, project and channel; one copy is kept per bucket, so it "
+    "was not stored for this source"
+)
+
+
+async def _unique_index_answer(
+    db, agent_id: str, project_id: str, channel: str, msg_id: str, content: str, own_source_id: str | None
+) -> dict:
+    """What a store whose INSERT the unique indexes ignored is answered with.
+
+    bug-825: decided as the probe decides, from the row the insert collided
+    with. Run inside the write transaction, so that row cannot change under it.
+    A msg_id collision is a skip whatever its source; a content collision under
+    another source id is refused, as the sequential probe refuses it. Both skips
+    stay id-less, as documented for this branch.
+    """
+    if msg_id:
+        row = await db.execute_fetchall(
+            "SELECT 1 FROM memories WHERE agent_id = ? AND project_id = ? AND msg_id = ? LIMIT 1",
+            (agent_id, project_id, msg_id),
+        )
+        if row:
+            return _store_skipped("duplicate (unique index)")
+    row = await db.execute_fetchall(
+        "SELECT source FROM memories WHERE agent_id = ? AND project_id = ? AND channel = ? AND content = ? LIMIT 1",
+        (agent_id, project_id, channel, content),
+    )
+    if row and _declared_source_id(row[0][0]) != own_source_id:
+        return _store_rejected(_OTHER_SOURCE_IN_BUCKET)
+    return _store_skipped("duplicate (unique index)")
 
 
 async def do_store(
@@ -337,6 +372,8 @@ async def do_store(
     # than cut: a shortened id, channel or project_id names a different row or
     # bucket. See MAX_KEY_FIELD_LENGTH for why they need a bound at all.
     too_long = _key_field_too_long(id=msg_id, channel=channel, project_id=project_id)
+    # bug-1017: agent_id is a key of the same kind, written into the row and its indexes.
+    too_long = too_long or _key_field_too_long(agent_id=agent_id)
     if too_long:
         return _store_rejected(too_long)
     # Only the length is refused here. A stamp nothing parses is still stored and
@@ -413,6 +450,14 @@ async def do_store(
         answer = await _store_dedup_answer(db, agent_id, project_id, channel, msg_id, content, own_source_id)
     if answer is not None:
         return answer
+    if session.PREVIEW.get():
+        # Everything above has passed, and nothing below reads the store before
+        # it writes (the second probe runs under the write lock, for a writer
+        # that is racing this one).
+        preview = {"ok": True, "result": "would_store", "dry_run": True}
+        if truncated:
+            preview["truncated"] = True
+        return preview
 
     # Overflow tree (docs/OVERFLOW_TREE_DESIGN.md §3): whether this text runs past
     # the embedding window decides whether its nodes are queued. Asked alongside the
@@ -462,17 +507,19 @@ async def do_store(
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (agent_id, project_id, msg_id, content, source, timestamp, metadata, embedding_blob, embedding_label, channel),
             )
+            if cursor.rowcount == 0:
+                # v2.5.2 additive asymmetry: the msg_id / content branches echo the
+                # existing row's id from their SELECT probe. The OR IGNORE fallback
+                # fires only when a concurrent writer slipped between those probes
+                # and this INSERT (bug-010 TOCTOU), and its skip stays id-less as
+                # documented. Callers keying on `id` MUST treat it as optional
+                # under `result="skipped"`. bug-825: the source is still checked
+                # here, under the write lock, as the probe checks it.
+                answer = await _unique_index_answer(
+                    db, agent_id, project_id, channel, msg_id, content, own_source_id
+                )
     if answer is not None:
         return answer
-    if cursor.rowcount == 0:
-        # v2.5.2 additive asymmetry: the msg_id / content branches echo the
-        # existing row's id from their SELECT probe. The OR IGNORE fallback fires
-        # only when a concurrent writer slipped between those probes and this
-        # INSERT (bug-010 TOCTOU), and a fresh SELECT to recover the id would
-        # re-enter the same TOCTOU seam we deliberately closed — so this branch
-        # stays id-less by design. Callers keying on `id` MUST treat it as
-        # optional under `result="skipped"`.
-        return _store_skipped("duplicate (unique index)")
     # lastrowid comes from this cursor's INSERT, so a store interleaved on the
     # shared connection cannot shift it (bug-010: the previous max-id re-SELECT
     # could bind a different row's id to the remote vector entry, making recall
@@ -713,6 +760,16 @@ class _Beside:
     def cancel(self) -> None:
         self._task.cancel()
 
+    async def settle(self) -> None:
+        """Wait for the arm to end and drop its outcome (bug-924).
+
+        For a caller that raises before reading the arm: the arm's reads finish while
+        the caller's loop still runs, instead of answering on a loop that may close."""
+        try:
+            await self._task
+        except BaseException:  # noqa: BLE001 - the caller re-raises its own error
+            pass
+
 
 class _QueryVectorSlot(list):
     """``query_vec_out`` that also says when the query vector arrives.
@@ -923,12 +980,16 @@ async def _recall_rrf(
         # fusion at a score of 0, the gate here reads their cosine and let them
         # through, and they filled the tail of any answer the near and lexical
         # lists left short of `limit`.
-        vector_results = await _search_vector(
-            db, agent_id, query, depth, min_similarity=rrf_min_sim,
-            channel=channel, project_id=project_id, source_id=source_id,
-            far_out=far_results if PRIOR_FAR_WEIGHT > 0 else None,
-            query_vec_out=query_vec_seen,
-        )
+        try:
+            vector_results = await _search_vector(
+                db, agent_id, query, depth, min_similarity=rrf_min_sim,
+                channel=channel, project_id=project_id, source_id=source_id,
+                far_out=far_results if PRIOR_FAR_WEIGHT > 0 else None,
+                query_vec_out=query_vec_seen,
+            )
+        except BaseException:
+            await lexical.settle()  # bug-924: no keyword read left running past the recall
+            raise
         for rank, row in enumerate(vector_results):
             if _content_excluded(row.get("content", ""), _excl):
                 continue
@@ -1081,12 +1142,16 @@ async def _recall_rsf(
     rsf_min_sim = vector._get_vector_threshold(agent_id) * RRF_THRESHOLD_FACTOR
     if vector._embedding_client:
         # bug-442: as under rrf, a far channel weighted 0 is not read at all.
-        near_rows = await _search_vector(
-            db, agent_id, query, depth, min_similarity=rsf_min_sim,
-            channel=channel, project_id=project_id, source_id=source_id,
-            far_out=far_rows if PRIOR_FAR_WEIGHT > 0 else None,
-            query_vec_out=query_vec_out,
-        )
+        try:
+            near_rows = await _search_vector(
+                db, agent_id, query, depth, min_similarity=rsf_min_sim,
+                channel=channel, project_id=project_id, source_id=source_id,
+                far_out=far_rows if PRIOR_FAR_WEIGHT > 0 else None,
+                query_vec_out=query_vec_out,
+            )
+        except BaseException:
+            await lexical.settle()  # bug-924
+            raise
         for row in near_rows:
             if _content_excluded(row.get("content", ""), _excl):
                 continue
@@ -1434,12 +1499,21 @@ def calibration_fingerprint() -> str:
     measures a quantity another weight does not produce. The weight is appended only
     when it is not the default, so a sidecar written at the default stays valid
     across this change. Read from this module's copy, the one the fusion reads.
+
+    bug-1015: the recall mode and whether confidence orders recall decide which score
+    the gate compares, so a gate measured under one is on another scale under the
+    other. Each is appended only when it is not the default, as the weight is.
     """
     from cpersona.utils import SCORING_VERSION
 
-    if PRIOR_FAR_WEIGHT == 1.0:
-        return SCORING_VERSION
-    return f"{SCORING_VERSION}+far_weight={PRIOR_FAR_WEIGHT:g}"
+    parts = [SCORING_VERSION]
+    if PRIOR_FAR_WEIGHT != 1.0:
+        parts.append(f"far_weight={PRIOR_FAR_WEIGHT:g}")
+    if RECALL_MODE != "rrf":  # bug-1015: the default mode
+        parts.append(f"mode={RECALL_MODE}")
+    if _confidence_orders():  # bug-1015
+        parts.append("confidence_ordering=legacy")
+    return "+".join(parts)
 
 
 def _confidence_orders() -> bool:
@@ -1478,6 +1552,7 @@ def _apply_prior(
     Called after the quality gate and autocut, before the count cut, so it moves rows
     within what was admitted and never admits or removes one (§3). Returns ``results``
     untouched -- the same list, in the same order -- when the age rate is 0, when
+    the recall is deep (the caller leaves ``span`` empty, bug-476), when
     confidence still orders (``legacy``), when the list is not uniformly fusion-scored
     (cascade keeps its stage order, bug-018), or when the scope has no dated row.
 
@@ -2318,6 +2393,45 @@ async def _period_has_remainder(db, iso, src, start: str, end: str) -> bool:
     return bool(rows)
 
 
+async def _cue_vector_reads(db, qv, iso, src, in_window, start, end, floor, depth, mode, *,
+                            agent_id, project_id, channel, source_id):
+    """The time cue's two vector reads of its period: the capped part and the remainder.
+
+    Returns ``(ranked, remainder, supplier)``; with the remainder off (``mode == "off"``)
+    the remainder is empty and the supplier None. The caller reads the pair again when
+    the database changed between them (bug-795).
+    """
+    survivors = await vector._chunked_cosine_scan(
+        db,
+        f"""SELECT id, embedding FROM memories
+           WHERE {iso.clause} AND embedding IS NOT NULL{src.and_clause} AND {in_window}
+           ORDER BY created_at DESC, id ASC
+           LIMIT ?""",
+        (*iso.params, *src.params, start, end, MAX_MEMORIES),
+        qv,
+        len(qv),
+        floor,
+        depth,
+    )
+    ranked = sorted(survivors, key=lambda s: (-s[2], s[0]))
+    if mode == "off":
+        return ranked, [], None
+    # The period's remainder (docs/BINARY_COARSE_SEARCH_DESIGN.md §6): the records
+    # past the cap above, in the same scan of the same period, searched through the
+    # coarse supplier and re-ranked by their stored vectors' cosine against the
+    # same floor. Both lists hold exact cosines, so they merge on that; a tie goes
+    # to the capped list (its rows sit earlier in the scan), then by scan position.
+    # In the default mode (auto) only a usable coarse index is asked: without one
+    # the remainder is empty, as with the setting off, and the stage notes whether
+    # the period had one to leave out (design §7).
+    remainder, supplier = await far_seats.ranked_with_source(
+        db, qv, agent_id=agent_id, project_id=project_id, channel=channel,
+        source_id=source_id, floor=floor, start=MAX_MEMORIES, period=(start, end),
+        live=mode == "on",
+    )
+    return ranked, remainder, supplier
+
+
 async def _search_cue_arm(
     db,
     agent_id: str,
@@ -2359,34 +2473,26 @@ async def _search_cue_arm(
 
         qv = np.array(query_vec[0], dtype=np.float32)
         floor = vector._get_vector_threshold(agent_id) * RRF_THRESHOLD_FACTOR
-        survivors = await vector._chunked_cosine_scan(
-            db,
-            f"""SELECT id, embedding FROM memories
-               WHERE {iso.clause} AND embedding IS NOT NULL{src.and_clause} AND {in_window}
-               ORDER BY created_at DESC, id ASC
-               LIMIT ?""",
-            (*iso.params, *src.params, start, end, MAX_MEMORIES),
-            qv,
-            len(qv),
-            floor,
-            depth,
-        )
-        ranked = sorted(survivors, key=lambda s: (-s[2], s[0]))
         mode = config.CUE_COARSE_MODE
-        if mode != "off":
-            # The period's remainder (docs/BINARY_COARSE_SEARCH_DESIGN.md §6): the records
-            # past the cap above, in the same scan of the same period, searched through the
-            # coarse supplier and re-ranked by their stored vectors' cosine against the
-            # same floor. Both lists hold exact cosines, so they merge on that; a tie goes
-            # to the capped list (its rows sit earlier in the scan), then by scan position.
-            # In the default mode (auto) only a usable coarse index is asked: without one
-            # the remainder is empty, as with the setting off, and the stage notes whether
-            # the period had one to leave out (design §7).
-            remainder, supplier = await far_seats.ranked_with_source(
-                db, qv, agent_id=agent_id, project_id=project_id, channel=channel,
-                source_id=source_id, floor=floor, start=MAX_MEMORIES, period=(start, end),
-                live=mode == "on",
+        # bug-795: the capped part and the remainder are two reads of a live table cut by
+        # scan position, as the near and far vector windows are (bug-742). A delete
+        # committed between them moves the remainder's first record into the capped
+        # part's last place after that part was read, so neither read sees it. The pair
+        # is read again, once, when the database changed while it was read.
+        for attempt in (1, 2):
+            stamp = await vector._change_stamp(db) if mode != "off" else None
+            ranked, remainder, supplier = await _cue_vector_reads(
+                db, qv, iso, src, in_window, start, end, floor, depth, mode,
+                agent_id=agent_id, project_id=project_id, channel=channel, source_id=source_id,
             )
+            if mode == "off" or await vector._change_stamp(db) == stamp:
+                break
+            if attempt == 2:
+                logger.warning(
+                    "The database changed while a time cue's capped part and remainder were "
+                    "read, twice; a record at the boundary between them may be in neither"
+                )
+        if mode != "off":
             note = _cue_remainder_note.get()
             if note is not None:
                 # Noted when the remainder was searched, or when records were left out:
@@ -2503,6 +2609,7 @@ async def do_recall(
     depth_seats: int = 0,
     providers_: providers.Providers | None = None,
     query_vec_out: list | None = None,
+    gate_out: dict | None = None,
 ) -> dict:
     """Recall, optionally returning the recall trace (docs/RECALL_PROCESS_DESIGN.md §1).
 
@@ -2531,6 +2638,11 @@ async def do_recall(
     read, so both use one set; a list the recall fills with the query vector it
     embedded, so the caller need not embed the query again; and a cue the caller
     already read, which is not read a second time. Library arguments, not tool ones.
+
+    ``gate_out`` is a dict the recall sets ``refused_all`` in when the quality gate
+    was handed rows and refused every one (bug-832), so a caller can tell a pool
+    the gate emptied from one nothing reached without asking for the trace. A
+    library argument, not a tool one; nothing is added to the response.
     """
     # Half of a surrogate pair cannot be bound as text. Whether a recall survived
     # one depended on which arm reached SQLite with it first, so it is refused
@@ -2570,20 +2682,28 @@ async def do_recall(
         **({"extra_keyword_seats": extra_keyword_seats} if extra_keyword_seats else {}),
         **({"depth_seats": depth_seats} if depth_seats else {}),
         **({"query_vec_out_": query_vec_out} if query_vec_out is not None else {}),
+        **({"gate_out_": gate_out} if gate_out is not None else {}),
     )
     if not trace:
         return await _recall_reading_keywords_once(agent_id, query, limit, **kwargs)
     from cpersona import __version__
+    from cpersona import acl
     from cpersona import utils as _utils
 
-    rec = recall_trace.TraceRecorder()
+    # bug-958 / bug-1007 / bug-993: figures counted over every agent's rows only for
+    # a caller that may read every agent.
+    rec = recall_trace.TraceRecorder(corpus_wide=acl.caller_holds_every_agent(acl.PERM_READ))
     rec.set("policy", {
         "scoring": _utils.SCORING_VERSION,
         "process": cue.POLICY if parsed_cue is not None else recall_trace.PROCESS_SINGLE_PASS,
         **({"propagation": propagation.POLICY} if propagation_seat else {}),
     })
     rec.set("server_version", __version__)
-    rec.set("providers", {"digest": active.digest, "slots": active.describe()})
+    # The slots only when they are not the built-in set; the digest says which set ran either way.
+    rec.set("providers", {
+        "digest": active.digest,
+        **({"slots": active.describe()} if active.digest != providers.builtin_digest() else {}),
+    })
     rec.set("scope", {"agent_id": agent_id, "project_id": project_id, "channel": channel, "source_id": source_id})
     rec.set("request", {
         "limit": limit, "deep": deep, "mode": RECALL_MODE,
@@ -2658,6 +2778,7 @@ async def _do_recall(
     extra_keyword_seats: int = 0,
     depth_seats: int = 0,
     query_vec_out_: list | None = None,
+    gate_out_: dict | None = None,
 ) -> dict:
     """Recall relevant memories using multi-strategy search.
 
@@ -2827,8 +2948,11 @@ async def _do_recall(
 
         # 2.6.0a7: the span the age weight is measured against, read inside this
         # connection (cached per scope). Nothing is read while the weight is off.
+        # bug-476: deep recall disables time decay, and the age weight is a time term
+        # of the same family, so a deep recall leaves the span unread and the weight
+        # off: a search for old, weak matches is not pushed back by their age.
         prior_span: tuple[datetime | None, datetime | None] = (None, None)
-        if PRIOR_AGE_RATE > 0 and not _confidence_orders():
+        if PRIOR_AGE_RATE > 0 and not deep and not _confidence_orders():
             span_min, span_max = await scope_stats.get_span(
                 db, agent_id, project_id=project_id, channel=channel
             )
@@ -2974,6 +3098,12 @@ async def _do_recall(
         gate_signal=gate_signal,
         pure_recency=pure_recency,
     )
+    # bug-832: rows were found and the gate refused all of them. Said to a caller
+    # that asked (reconstruct's shortfall reason), whether or not the rescue fires.
+    if gate_out_ is not None and any(r.get("id") != -1 for r in pre_gate) and not any(
+        r.get("id") != -1 for r in results
+    ):
+        gate_out_["refused_all"] = True
 
     # bug-183 (2.5.2): the gate is a filter with no floor, so a query whose every hit is
     # lexical-but-semantically-distant (identifier/hash lookup, cross-lingual, a needle in
@@ -3640,6 +3770,11 @@ async def _do_recall(
         pool_records=pool_memories, window=MAX_MEMORIES,
         session_key=session_key_resolved, declared=session_key_declared,
     )
+    if suggestion is None:
+        # One field, so one thing to relay at a time: a store shown the full tool
+        # list because nobody chose says so on a recall that has nothing else to
+        # suggest, and keeps its turn for the next one otherwise.
+        suggestion = tool_surface.notice()
     if suggestion is not None:
         result["suggestion"] = suggestion
     return result
@@ -4280,28 +4415,15 @@ _TOKEN_RE = re.compile(f"[{_CJK_CLASS}]+|[^\\s{_CJK_CLASS}]+")
 
 
 def _build_fts_query(query: str) -> str:
-    """Build an FTS5 MATCH expression for a (possibly CJK) query.
+    """The literal FTS5 compiler: no punctuation is stripped from any token.
 
-    Both FTS tables are trigram-tokenised. Whitespace tokenisation
-    (``query.split()``) breaks for Japanese/Chinese, which have no inter-word
-    spaces: the whole sentence collapses into one phrase that no document
-    contains verbatim, so the keyword retriever returns nothing and recall
-    falls back to vector-only (the recall-contamination root cause).
-
-    Since the index is trigram-tokenised, we decompose each CJK run into its
-    overlapping 3-grams and OR every term together, so a document is retrieved
-    whenever it shares any 3-gram with the query (e.g. 'のパン'). ASCII runs are
-    kept whole. Terms shorter than 3 codepoints can never match a trigram index,
-    so they are dropped here and left to the caller's LIKE fallback. Returns ""
-    when no usable term can be formed.
-
-    bug-215: punctuation is NOT stripped. The trigram tokenizer indexes it as an
-    ordinary character, so 'CVE-2024-3094' and 'bug-183' only match with their
-    hyphens intact — mangling them to 'CVE20243094' made the exact-match row
-    invisible to the keyword channel, and _search_memories_keyword's LIKE
-    fallback cannot save it (it only runs when FTS returned ZERO rows, so any
-    other matching term hides the loss). The only character that needs
-    neutralising is the FTS5 phrase quote, which is escaped by doubling.
+    Recall does not call this. It compiles its expression with
+    ``_build_fts_recall_query``, whose docstring describes the tokenisation the
+    two share. This one is kept unchanged so earlier measurements can be
+    reproduced (``benchmarks/measurements/df_tiering_grid.py`` imports it). It
+    differs from the recall compiler in two ways: punctuation at the ends of a
+    token stays in the phrase ('CVE-2024-3094.' is one phrase with its full
+    stop), and it takes no extra terms.
     """
     return " OR ".join(_fts_phrases(query))
 
@@ -4321,22 +4443,56 @@ def _fts_phrases(query: str) -> list[str]:
 
 
 def _build_fts_recall_query(query: str, extra_terms: list[str] | None = None) -> str:
-    """Experimental edges policy; the literal FTS compiler stays unchanged.
+    """Build the FTS5 MATCH expression recall runs for a (possibly CJK) query.
+
+    Both FTS tables are trigram-tokenised. Whitespace tokenisation
+    (``query.split()``) breaks for Japanese/Chinese, which have no inter-word
+    spaces: the whole sentence collapses into one phrase that no document
+    contains verbatim, so the keyword retriever returns nothing and recall
+    falls back to vector-only (the recall-contamination root cause).
+
+    Since the index is trigram-tokenised, we decompose each CJK run into its
+    overlapping 3-grams and OR every term together, so a document is retrieved
+    whenever it shares any 3-gram with the query. ASCII runs are kept whole.
+    Terms shorter than 3 codepoints can never match a trigram index, so they
+    are dropped here; the memory keyword search's LIKE fallback, which matches
+    the whole query and each extra term as a substring, can still find them,
+    and episode search has no such fallback. Returns "" when no usable term can
+    be formed.
+
+    Before that, ``_fts_recall_phrases`` strips the characters
+    ``"'`.,;:!?()[]{}`` from both ends of each whitespace-separated token and
+    joins the tokens back with spaces, so '(bug-183),' and 'CVE-2024-3094.'
+    compile to the identifier alone. Nothing inside a token is stripped.
+
+    bug-215: hyphens inside a token are kept. The trigram tokenizer indexes
+    punctuation as an ordinary character, so 'CVE-2024-3094' and 'bug-183' only
+    match with their hyphens intact -- mangling them to 'CVE20243094' made the
+    exact-match row invisible to the keyword channel, and
+    _search_memories_keyword's LIKE fallback cannot save it (it only runs when
+    FTS returned no row, so any other matching term hides the loss). A double
+    quote left inside a token is escaped by doubling, as an FTS5 phrase needs.
 
     ``extra_terms`` (2.6, associative memory stage 1) are OR-ed in as whole
-    phrases: a declared alias names one thing, so ``Miz Eye`` must not match a
-    row that merely contains ``Eye``. A phrase shorter than a trigram cannot
-    match the index and is left to the LIKE fallback, as short query terms are.
-    Without extra terms the expression is exactly the one it always was.
+    phrases, after the query's: a declared alias names one thing, so ``Miz Eye``
+    must not match a row that merely contains ``Eye``. A phrase shorter than a
+    trigram cannot match the index and is dropped here, as short query terms
+    are. Without extra terms the expression is the query's phrases alone.
+
+    bug-969: the expression is built from the first ``FTS_QUERY_MAX_CHARS``
+    characters of the query and holds at most ``FTS_MAX_PHRASES`` of its
+    phrases, the first ones; the extra terms have their own bound.
     """
     return " OR ".join(_fts_recall_phrases(query, extra_terms))
 
 
 def _fts_recall_phrases(query: str, extra_terms: list[str] | None = None) -> list[str]:
     """The quoted phrases ``_build_fts_recall_query`` ORs together, in its order."""
+    # bug-969: the query's length is the caller's; the expression's is bounded.
+    query = query[:FTS_QUERY_MAX_CHARS]
     normalized = " ".join(token.strip("\"'`.,;:!?()[]{}") for token in query.split())
     phrases = ['"' + t.replace('"', '""') + '"' for t in dict.fromkeys(extra_terms or ()) if len(t) >= 3]
-    return _fts_phrases(normalized) + phrases
+    return _fts_phrases(normalized)[:FTS_MAX_PHRASES] + phrases
 
 
 # FTS5's bm25 (ext/fts5/fts5_aux.c, the same in SQLite 3.40 and 3.50) gives phrase i the
@@ -4363,6 +4519,18 @@ COMMON_PHRASE_MAX_COUNTS = 64
 # SQLITE_MAX_LIKE_PATTERN_LENGTH as SQLite ships it: the longest LIKE pattern, in
 # bytes, that the keyword arm's fallback hands to SQLite.
 _LIKE_PATTERN_MAX_BYTES = 50_000
+# bug-969: the full-text expression of a recall reads at most this many characters of
+# the query and ORs at most this many of its phrases. One phrase per distinct token or
+# trigram, each as long as the caller made it, ran over the index every agent shares
+# on the connection every recall's lexical arms share. 256 phrases hold a question of
+# 258 CJK characters, or 256 distinct words; later phrases are not matched.
+FTS_QUERY_MAX_CHARS = 1024
+FTS_MAX_PHRASES = 256
+# bug-987: the longest term the LIKE fallback matches, in characters. SQLite's LIKE
+# retries a pattern from each place in a row where it could start, so one statement
+# costs up to row length x pattern length per row in scope. 256 is the longest a
+# declared term can be (associations.MAX_TEXT), so every extra term still qualifies.
+LIKE_FALLBACK_MAX_CHARS = 256
 
 
 async def _common_phrases(db, phrases: list[str]) -> set[str]:
@@ -4605,7 +4773,7 @@ async def _search_memories_keyword(
                         rows, report = None, None
                     rec = recall_trace.current()
                     if rec is not None and report is not None:
-                        rec.data.setdefault("keyword_ranking", []).append(report)
+                        rec.keyword_ranking(report)
                 if rows is None:
                     rows = await db.execute_fetchall(keyword_sql, (fts_query, *iso_m.params, *src_params_m, limit))
             except sqlite3.OperationalError as e:
@@ -4625,7 +4793,9 @@ async def _search_memories_keyword(
     # so it caps how many *matching* rows are fetched (always >= limit; the
     # return slices to limit). Old rows stay reachable; no decoupling needed.
     scan_limit = min(MAX_MEMORIES, max(limit * 5, 50))
-    patterns = [_like_escape_contains(query)]
+    # bug-987: a longer query is not matched here; its cost would grow with the query.
+    # The extra terms are declared terms, no longer than the bound.
+    patterns = [_like_escape_contains(query)] if len(query) <= LIKE_FALLBACK_MAX_CHARS else []
     patterns += [_like_escape_contains(t) for t in dict.fromkeys(extra_terms or ()) if t.strip() and t != query]
     # SQLite refuses the whole statement when one LIKE pattern is longer than its
     # pattern limit ("LIKE or GLOB pattern too complex"), and the query's length is
@@ -4697,12 +4867,22 @@ async def do_archive_episode(
             "error": "summary is required to archive an episode",
         }
     # The same bound store applies to these keys, for the same reason.
-    too_long = _key_field_too_long(channel=channel, project_id=project_id)
+    # bug-1018: agent_id included; it leads the row and three episode indexes.
+    too_long = _key_field_too_long(agent_id=agent_id, channel=channel, project_id=project_id)
     if too_long:
         return {"ok": False, "episode_id": None, "error": too_long}
     # The two history stamps the row will hold, chosen as _prepare_episode_row
     # chooses them, so what is judged below is what would be written.
     start_time, end_time = _history_span(history)
+    # bug-1000: store's timestamp cap, applied to the two stamps the row keeps.
+    # Refused rather than cut, as store refuses: a shortened stamp names another instant.
+    for stamp in (start_time, end_time):
+        if stamp is not None and len(stamp) > MAX_TIMESTAMP_LENGTH:
+            return {
+                "ok": False,
+                "episode_id": None,
+                "error": f"history timestamp too long ({len(stamp)} chars, max {MAX_TIMESTAMP_LENGTH})",
+            }
     # Half of a surrogate pair cannot be bound as text, and the INSERT raised
     # after the embedding had been paid for, with no episode_id in the answer.
     surrogate = lone_surrogate_issue(

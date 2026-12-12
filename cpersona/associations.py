@@ -37,6 +37,7 @@ empty, which is what keeps an empty graph a no-op (invariant 2).
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import unicodedata
@@ -51,7 +52,7 @@ from cpersona.utils import episode_timestamp, fits_sqlite_integer
 logger = logging.getLogger(__name__)
 
 # Bounds on one call. A declaration that names more is cut at the bound and
-# says so, item by item, in `dropped`.
+# says so in `dropped`: one entry per list it cut, counting what was left out.
 MAX_ITEMS = 64
 MAX_ALIASES = 32
 MAX_TEXT = 256
@@ -116,6 +117,16 @@ def _text(value) -> str | None:
     return value
 
 
+def _excess(name: str, items: list, bound: int, unit: str) -> list[dict]:
+    """The report of the items of `name` past `bound`: one entry that counts them, or none.
+
+    bug-973, bug-974: an entry per excess item made the response grow with the
+    request, past anything the call read or wrote.
+    """
+    extra = len(items) - bound
+    return [{"item": name, "reason": f"{extra} beyond the {bound}-{unit} bound"}] if extra > 0 else []
+
+
 class _Scope:
     __slots__ = ("agent_id", "project_id", "channel")
 
@@ -167,6 +178,54 @@ async def _resolve_entity(db, scope: _Scope, normalized: str, *, exact: bool = F
     return None
 
 
+class _ScopeNames:
+    """What a normalized name or alias resolves to, for one carry: each scope read once.
+
+    `_resolve_entity` answers one name by reading every entity of the scope (its OR
+    between the name and the alias keeps the name out of the index seek), which is
+    what a declaration of a few entities needs. A carry resolves every entity and
+    alias of a graph in one write transaction, so asked per name it read the scope
+    once for each of them: the square of the graph's size, with the write lock held
+    (bug-1038). Here a scope's names and aliases are read on first use and kept
+    current with what the carry itself writes. Nothing else can write meanwhile.
+
+    The answer is the one `_resolve_entity` gives: the lowest id among the entities
+    of the first visible scope that holds the name, as a name or as an alias.
+    """
+
+    def __init__(self) -> None:
+        self._read: dict[tuple[str, str, str], dict[str, int]] = {}
+
+    async def _of(self, db, key: tuple[str, str, str]) -> dict[str, int]:
+        names = self._read.get(key)
+        if names is None:
+            names = {}
+            for sql in (
+                "SELECT e.normalized, e.id FROM entities e "
+                "WHERE e.agent_id = ? AND e.project_id = ? AND e.channel = ?",
+                "SELECT a.normalized, e.id FROM entities e JOIN entity_aliases a ON a.entity_id = e.id "
+                "WHERE e.agent_id = ? AND e.project_id = ? AND e.channel = ?",
+            ):
+                for normalized, entity_id in await db.execute_fetchall(sql, key):
+                    names[normalized] = min(entity_id, names.get(normalized, entity_id))
+            self._read[key] = names
+        return names
+
+    async def resolve(self, db, scope: _Scope, normalized: str, *, exact: bool = False) -> int | None:
+        scopes = _visible_scopes(scope)
+        for project_id, channel in scopes[:1] if exact else scopes:
+            found = (await self._of(db, (scope.agent_id, project_id, channel))).get(normalized)
+            if found is not None:
+                return found
+        return None
+
+    def wrote(self, scope: _Scope, normalized: str, entity_id: int) -> None:
+        """An entity of exactly `scope` now answers to `normalized`: the carry wrote it."""
+        names = self._read.get((scope.agent_id, scope.project_id, scope.channel))
+        if names is not None:  # a scope not read yet is read with this row in it
+            names[normalized] = min(entity_id, names.get(normalized, entity_id))
+
+
 async def _register_entity(
     db, scope: _Scope, name: str, declared_by: str, now: str, *, exact: bool = False
 ) -> tuple[int, bool]:
@@ -190,25 +249,37 @@ async def _register_entity(
     return cur.lastrowid, True
 
 
-async def _alias_refusal(db, scope: _Scope, entity_id: int, alias: str) -> str | None:
-    """Why `alias` cannot be attached to `entity_id` in this scope, or None."""
+async def _alias_refusal(
+    db, scope: _Scope, entity_id: int, alias: str, names: _ScopeNames | None = None
+) -> str | None:
+    """Why `alias` cannot be attached to `entity_id` in this scope, or None.
+
+    `names` is a carry's reading of its scopes, asked in place of the store.
+    """
     normalized = normalize(alias)
     if not normalized:
         return "empty after normalization"
-    owner = await _resolve_entity(db, scope, normalized)
+    if names is not None:
+        owner = await names.resolve(db, scope, normalized)
+    else:
+        owner = await _resolve_entity(db, scope, normalized)
     if owner is not None and owner != entity_id:
         return "already names another entity in this scope"
     return None
 
 
-async def _add_alias(db, scope: _Scope, entity_id: int, alias: str) -> str | None:
-    """Attach an alias; the reason it could not be, or None."""
-    reason = await _alias_refusal(db, scope, entity_id, alias)
+async def _add_alias(
+    db, scope: _Scope, entity_id: int, alias: str, names: _ScopeNames | None = None
+) -> str | None:
+    """Attach an alias to an entity of exactly `scope`; the reason it could not be, or None."""
+    reason = await _alias_refusal(db, scope, entity_id, alias, names)
     if reason is None:
         await db.execute(
             "INSERT OR IGNORE INTO entity_aliases (entity_id, alias, normalized) VALUES (?, ?, ?)",
             (entity_id, alias, normalize(alias)),
         )
+        if names is not None:
+            names.wrote(scope, normalize(alias), entity_id)
     return reason
 
 
@@ -251,8 +322,14 @@ async def declare(
 
     `anchor_ref` names the record the declaration is evidenced by. Every
     entity named in `entities` is recorded as mentioned by it, and every
-    relation carries it as its `anchor_ref`. It must be a record of this agent;
-    otherwise every item that needed it is dropped with that reason.
+    relation carries it as its `anchor_ref`. It is optional, and it must be a
+    record of this agent: one that is not is reported in `dropped` with that reason
+    and the declaration is recorded as if no anchor had been named, every entity
+    and relation unanchored. The tool's description promises this ("malformed items
+    are reported and skipped; nothing else in the call is refused for them"), and
+    tests/test_associations_declare.py pins it (bug-451). An unanchored relation is
+    not removed with a record, and declaring it again with a correct anchor adds a
+    second row, because the anchor is part of a relation's key.
     """
     if declared_by not in DECLARED_BY:
         raise ValueError("declared_by must be one of " + ", ".join(DECLARED_BY))
@@ -282,10 +359,7 @@ async def declare(
             else:
                 anchor = canonical_ref(anchor)
 
-        for index, item in enumerate(entities):
-            if index >= MAX_ITEMS:
-                dropped.append({"item": f"entities[{index}]", "reason": f"beyond the {MAX_ITEMS}-item bound"})
-                continue
+        for index, item in enumerate(entities[:MAX_ITEMS]):
             name = _text(item.get("name")) if isinstance(item, dict) else None
             if name is None:
                 dropped.append({"item": f"entities[{index}]", "reason": "name must be a nonempty string"})
@@ -299,25 +373,20 @@ async def declare(
                 db, scope, name, declared_by, now, exact=carries_aliases
             )
             entry = {"id": entity_id, "name": name, "created": created}
-            for a_index, alias in enumerate(aliases):
-                label = f"entities[{index}].aliases[{a_index}]"
-                if a_index >= MAX_ALIASES:
-                    dropped.append({"item": label, "reason": f"beyond the {MAX_ALIASES}-alias bound"})
-                    continue
+            for a_index, alias in enumerate(aliases[:MAX_ALIASES]):
                 text = _text(alias)
                 reason = "must be a nonempty string" if text is None else await _add_alias(db, scope, entity_id, text)
                 if reason:
-                    dropped.append({"item": label, "reason": reason})
+                    dropped.append({"item": f"entities[{index}].aliases[{a_index}]", "reason": reason})
+            dropped.extend(_excess(f"entities[{index}].aliases", aliases, MAX_ALIASES, "alias"))
             if anchor:
                 await _add_mention(db, entity_id, anchor, declared_by, now)
                 report["mentions"] += 1
             report["entities"].append(entry)
+        dropped.extend(_excess("entities", entities, MAX_ITEMS, "item"))
 
-        for index, item in enumerate(relations):
+        for index, item in enumerate(relations[:MAX_ITEMS]):
             label = f"relations[{index}]"
-            if index >= MAX_ITEMS:
-                dropped.append({"item": label, "reason": f"beyond the {MAX_ITEMS}-item bound"})
-                continue
             if not isinstance(item, dict):
                 dropped.append({"item": label, "reason": "must be an object"})
                 continue
@@ -348,6 +417,7 @@ async def declare(
                 key,
             )
             report["relations"].append(rows[0][0])
+        dropped.extend(_excess("relations", relations, MAX_ITEMS, "item"))
     return report
 
 
@@ -358,11 +428,7 @@ def _retract_list(items, name: str, dropped: list) -> tuple[list, list[dict]]:
     if not isinstance(items, list):
         dropped.append({"item": f"retract.{name}", "reason": "must be a list"})
         return [], []
-    excess = [
-        {"item": f"retract.{name}[{index}]", "reason": f"beyond the {MAX_ITEMS}-item bound"}
-        for index in range(MAX_ITEMS, len(items))
-    ]
-    return items[:MAX_ITEMS], excess
+    return items[:MAX_ITEMS], _excess(f"retract.{name}", items, MAX_ITEMS, "item")
 
 
 async def retract(
@@ -581,6 +647,7 @@ async def carry(
     out = Carried(entity_map=dict(entity_map or {}))
     owners: dict[int, str] = {}
     now = _now()
+    names = _ScopeNames()  # bug-1038: each scope's names are read once, not once per entity
     for old_id, record in graph.entities.items():
         name = _text(record.get("name"))
         declared_by = record.get("declared_by")
@@ -590,7 +657,7 @@ async def carry(
             out.dropped += 1
             continue
         scope = _Scope(owner, record.get("project_id"), record.get("channel"))
-        entity_id = await _resolve_entity(db, scope, normalize(name), exact=True)
+        entity_id = await names.resolve(db, scope, normalize(name), exact=True)
         if entity_id is None:
             if dry_run:
                 entity_id = -old_id  # stands in for the row a real run would register
@@ -602,6 +669,7 @@ async def carry(
                      _stamp(record.get("created_at"), now)),
                 )
                 entity_id = cur.lastrowid
+                names.wrote(scope, normalize(name), entity_id)
         out.entity_map[old_id] = entity_id
         owners[old_id] = owner
         out.entities += 1
@@ -611,9 +679,9 @@ async def carry(
             if text is None:
                 reason = "must be a nonempty string"
             elif dry_run:
-                reason = await _alias_refusal(db, scope, entity_id, text)
+                reason = await _alias_refusal(db, scope, entity_id, text, names)
             else:
-                reason = await _add_alias(db, scope, entity_id, text)
+                reason = await _add_alias(db, scope, entity_id, text, names)
             if reason:
                 out.aliases_dropped += 1
                 out.incomplete.add(old_id)
@@ -765,7 +833,9 @@ async def follow_rechannelled(db, moved: dict[int, tuple[str, str]], *, from_cha
                                  (relation["object_kind"], relation["object_id"])):
                 if kind == "entity":
                     take(channel, end_id)
-            per_channel[channel].relations.append({**relation, "channel": channel})
+            # bug-814: a relation between two records carries no entity, so take()
+            # may not have created this channel's graph yet.
+            per_channel.setdefault(channel, Graph()).relations.append({**relation, "channel": channel})
             gone_relations.append(relation["id"])
         if not per_channel:
             continue
@@ -942,16 +1012,27 @@ async def record_links(
         return []
     iso = isolation_where(agent_id=agent_id, project_id=project_id, channel=channel, alias="r")
     links: set[tuple[str, str, str]] = set()
+    # The other end has to be in the pool too, so the store is asked for those rows
+    # only. One JSON list per kind: a pool is as long as a caller's candidate list.
+    pooled = {kind: json.dumps(sorted(set(by_kind.get(kind, ())))) for kind in ("mem", "ep")}
     async with connection() as db:
         for kind, ids in sorted(by_kind.items()):
             for offset in range(0, len(ids), 500):
                 batch = ids[offset:offset + 500]
                 marks = ",".join("?" for _ in batch)
+                # bug-1037: found from the pool's records through the subject index.
+                # With the agent term beside the ids in one WHERE, a planner with no
+                # statistics read every relation the agent has declared, covering
+                # index or not, to return the few between these records. CROSS JOIN
+                # fixes the order (see _neighbourhood).
                 rows = await db.execute_fetchall(
+                    "WITH declared(id) AS ("
+                    f"SELECT id FROM relations WHERE subject_kind = ? AND subject_id IN ({marks})) "
                     "SELECT r.subject_kind, r.subject_id, r.predicate, r.object_kind, r.object_id "
-                    f"FROM relations r WHERE {iso.clause} AND r.subject_kind = ? AND r.subject_id IN ({marks}) "
-                    "AND r.object_kind IN ('mem', 'ep')",
-                    (*iso.params, kind, *batch),
+                    f"FROM declared CROSS JOIN relations r ON r.id = declared.id WHERE {iso.clause} "
+                    "AND ((r.object_kind = 'mem' AND r.object_id IN (SELECT value FROM json_each(?))) "
+                    "OR (r.object_kind = 'ep' AND r.object_id IN (SELECT value FROM json_each(?))))",
+                    (kind, *batch, *iso.params, pooled["mem"], pooled["ep"]),
                 )
                 for s_kind, s_id, predicate, o_kind, o_id in rows:
                     subject, obj = f"{s_kind}:{s_id}", f"{o_kind}:{o_id}"
@@ -980,8 +1061,9 @@ class WalkGraph:
     # Entities whose `records` list was cut by the fetch bound.
     records_cut: set[int] = field(default_factory=set)
     # Entities a loaded relation leads to that the neighbourhood did not expand:
-    # past the hop bound, or past NEIGHBOURHOOD_MAX_ENTITIES. A walk that steps
-    # onto one within its hop bound was cut by the entity bound.
+    # past the hop bound, or past NEIGHBOURHOOD_MAX_ENTITIES -- and entities whose
+    # relations NEIGHBOURHOOD_MAX_RELATIONS left unread. A walk that steps onto one
+    # within its hop bound was cut by one of those bounds.
     unexpanded: set[int] = field(default_factory=set)
 
 
@@ -996,18 +1078,32 @@ class WalkGraph:
 #: past the cut are left unfollowed and reported as the hop bound's are.
 NEIGHBOURHOOD_MAX_ENTITIES = 256
 
+#: How many relation rows one neighbourhood keeps (bug-975); its query reads at most
+#: one more, which tells a cut from a read that fits exactly. The entity bound caps
+#: how many entities get a distance, not how many relations are read: one pair of
+#: entities can carry any number of relations, and a hub any number of spokes, so
+#: the read, the walk's adjacency and traverse's response grew with them. Each read
+#: takes the most recently declared first, closer hops before farther ones; where
+#: the bound binds, the entities whose relations were not all read are reported as
+#: the entity bound's are, as a relation left unfollowed. Server policy, four times
+#: NEIGHBOURHOOD_MAX_ENTITIES, so a graph below it reads what it always read.
+NEIGHBOURHOOD_MAX_RELATIONS = 1024
+
 
 async def _neighbourhood(
-    db, agent_id: str, starts: list[int], max_hops: int, project_id: str | None, channel: str
+    db, agent_id: str, starts: list[int], max_hops: int, project_id: str | None, channel: str,
+    *, cut: set[int] | None = None,
 ) -> tuple[dict[int, tuple], dict[int, int], dict[int, int]]:
     """Breadth first from `starts` over entity → entity relations in scope, either direction.
 
     Returns `(edges, distance, recency)`:
 
     * `edges` — relation id → (subject, object, predicate, declared_at, anchor_ref,
-      declared_by), for every relation touching an expanded entity. The relations
+      declared_by), for every relation touching an expanded entity, at most
+      NEIGHBOURHOOD_MAX_RELATIONS of them in all. The relations
       of entities AT the bound are loaded too, so a caller can tell one was left
-      unfollowed; the entities they lead to get no distance.
+      unfollowed; the entities they lead to get no distance. `cut`, when given,
+      receives the entities whose relations that bound left partly or wholly unread.
     * `distance` — entity → hops, for every entity within `max_hops`, at most
       NEIGHBOURHOOD_MAX_ENTITIES of them. Where that bound binds, expansion stops at
       that hop, and the entities reached by the less recent relations get no
@@ -1023,6 +1119,7 @@ async def _neighbourhood(
     edges: dict[int, tuple] = {}
     distance = {e: 0 for e in starts}
     frontier = sorted(distance)
+    rows_left = NEIGHBOURHOOD_MAX_RELATIONS
     for hop in range(max_hops + 1):
         if not frontier:
             break
@@ -1030,15 +1127,40 @@ async def _neighbourhood(
         nxt: dict[int, tuple[str, int]] = {}
         for offset in range(0, len(frontier), 250):
             batch = frontier[offset:offset + 250]
+            if rows_left <= 0:
+                if cut is not None:
+                    cut.update(batch)
+                continue
             marks = ",".join("?" for _ in batch)
-            for rel_id, subject, obj, predicate, declared_at, anchor, declared_by in await db.execute_fetchall(
+            # bug-975: newest first and at most what the bound has left, plus one row
+            # that tells a cut from a read that exactly fits.
+            #
+            # bug-1036: the relations are found from the entities being expanded, once
+            # as subject and once as object, each through its own index, and only
+            # those rows are then read. Written as one WHERE with an OR between the
+            # two sides, a planner with no statistics (nothing in this package runs
+            # ANALYZE) took idx_relations_object on object_kind alone whenever the
+            # call named no project, or a project and no channel, and so visited the
+            # entity relations of every agent in the store before the sort. CROSS
+            # JOIN fixes the order: SQLite never reorders across it.
+            rows = await db.execute_fetchall(
+                "WITH touching(id) AS ("
+                f"SELECT id FROM relations WHERE subject_kind = 'entity' AND subject_id IN ({marks}) "
+                f"UNION SELECT id FROM relations WHERE object_kind = 'entity' AND object_id IN ({marks})) "
                 "SELECT r.id, r.subject_id, r.object_id, r.predicate, r.declared_at, r.anchor_ref, r.declared_by "
-                "FROM relations r JOIN entities s ON s.id = r.subject_id JOIN entities o ON o.id = r.object_id "
+                "FROM touching CROSS JOIN relations r ON r.id = touching.id "
+                "JOIN entities s ON s.id = r.subject_id JOIN entities o ON o.id = r.object_id "
                 f"WHERE {iso_r.clause} AND {iso_s.clause} AND {iso_o.clause} "
                 "AND r.subject_kind = 'entity' AND r.object_kind = 'entity' "
-                f"AND (r.subject_id IN ({marks}) OR r.object_id IN ({marks}))",
-                (*iso_r.params, *iso_s.params, *iso_o.params, *batch, *batch),
-            ):
+                "ORDER BY r.declared_at DESC, r.id LIMIT ?",
+                (*batch, *batch, *iso_r.params, *iso_s.params, *iso_o.params, rows_left + 1),
+            )
+            if len(rows) > rows_left:
+                rows = rows[:rows_left]
+                if cut is not None:
+                    cut.update(batch)
+            rows_left -= len(rows)
+            for rel_id, subject, obj, predicate, declared_at, anchor, declared_by in rows:
                 edges[rel_id] = (subject, obj, predicate, declared_at, anchor, declared_by)
                 for end in (subject, obj):
                     if end not in distance and (end not in nxt or (declared_at, -rel_id) > nxt[end]):
@@ -1145,6 +1267,37 @@ async def _mentioning_records(
     return found[:limit], total
 
 
+async def _readable_refs(
+    db, refs, *, agent_id: str, project_id: str | None, channel: str, source_id: str
+) -> set[str]:
+    """The refs among `refs` that name a record the call could read directly.
+
+    Readable as in `_mentioning_records`: this agent's, in the call's project and
+    channel, matching `source_id`, and an episode only where recall would return one.
+    """
+    ids: dict[str, list[int]] = {"mem": [], "ep": []}
+    for ref in refs:
+        parsed = parse_ref(ref)
+        if parsed is not None and canonical_ref(ref) == ref:
+            ids[parsed[0]].append(parsed[1])
+    iso = isolation_where(agent_id=agent_id, project_id=project_id, channel=channel, alias="t")
+    readable: set[str] = set()
+    for kind, row_ids in ids.items():
+        if not row_ids or (kind == "ep" and source_id and not channel):
+            continue
+        # Episodes carry no source; where they are readable at all, the filter is off.
+        src = source_id_where(source_id if kind == "mem" else "", alias="t")
+        for offset in range(0, len(row_ids), 500):
+            batch = row_ids[offset:offset + 500]
+            marks = ",".join("?" for _ in batch)
+            rows = await db.execute_fetchall(
+                f"SELECT t.id FROM {_TABLE[kind]} t WHERE t.id IN ({marks}) AND {iso.clause}{src.and_clause}",
+                (*batch, *iso.params, *src.params),
+            )
+            readable.update(f"{kind}:{r[0]}" for r in rows)
+    return readable
+
+
 async def walk_graph(
     agent_id: str,
     start_refs: list[str],
@@ -1184,7 +1337,10 @@ async def walk_graph(
             return graph
 
         mentioned = sorted({e for ids in graph.mentions.values() for e in ids})
-        edges, distance, recency = await _neighbourhood(db, agent_id, mentioned, max_hops, project_id, channel)
+        unread: set[int] = set()
+        edges, distance, recency = await _neighbourhood(
+            db, agent_id, mentioned, max_hops, project_id, channel, cut=unread
+        )
         for rel_id, (subject, obj, predicate, *_) in edges.items():
             if subject == obj:
                 continue
@@ -1193,6 +1349,7 @@ async def walk_graph(
         for entries in graph.adjacency.values():
             entries.sort()
         graph.unexpanded = {end for subject, obj, *_ in edges.values() for end in (subject, obj) if end not in distance}
+        graph.unexpanded |= unread  # bug-975: their relations were not all read
 
         # Records are read for every entity some start reaches through at least one
         # relation. Distance from the union of the starts is not that: an entity one
@@ -1279,7 +1436,10 @@ async def traverse(
         if not starts:
             response["reason"] = "no_such_entity"
             return response
-        edges, distance, recency = await _neighbourhood(db, agent_id, starts, max_hops, project_id, channel)
+        unread: set[int] = set()
+        edges, distance, recency = await _neighbourhood(
+            db, agent_id, starts, max_hops, project_id, channel, cut=unread
+        )
 
         # The relation that reached an entity: from one hop closer, most recent first.
         reached_by: dict[int, int] = {}
@@ -1316,17 +1476,24 @@ async def traverse(
                 mentions_cut = True
             response["entities"].append(entry)
 
+        anchors = {edges[r][4] for r in edges if edges[r][4] and edges[r][0] in kept_set and edges[r][1] in kept_set}
+        readable_anchors = await _readable_refs(
+            db, anchors, agent_id=agent_id, project_id=project_id, channel=channel, source_id=source_id
+        )
+
     for rel_id in sorted(edges, key=lambda r: recency[r]):
         subject, obj, predicate, declared_at, anchor, declared_by = edges[rel_id]
         if subject in kept_set and obj in kept_set:
             relation: dict = {"id": rel_id, "subject": subject, "predicate": predicate, "object": obj,
                               "declared_by": declared_by, "declared_at": declared_at}
-            if anchor:
+            # bug-920: the anchor is a record ref, listed only when this call could read it.
+            if anchor in readable_anchors:
                 relation["anchor_ref"] = anchor
             response["relations"].append(relation)
 
     omitted = []
-    if any(end not in distance for subject, obj, *_ in edges.values() for end in (subject, obj)):
+    # bug-975: relations the read bound left unread are unfollowed ones too.
+    if unread or any(end not in distance for subject, obj, *_ in edges.values() for end in (subject, obj)):
         omitted.append("max_hops")
     if len(order) > len(kept) or mentions_cut:
         omitted.append("limit")

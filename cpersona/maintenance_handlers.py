@@ -390,7 +390,9 @@ async def do_check_health(
         # episodes/profiles, so a dashboard reading stats.episodes saw every agent's
         # episodes. Empty agent_id keeps the corpus-wide totals.
         stats = {
-            "db_size_bytes": db_size_bytes,
+            # bug-992: the file holds every agent's records, so its size is given to
+            # the whole-store call only (the bug-062 rule, as for changes_since_build).
+            **({"db_size_bytes": db_size_bytes} if not agent_id else {}),
             "memories": total,
             "episodes": (
                 await db.execute_fetchall(
@@ -445,7 +447,9 @@ async def do_check_health(
     # `status`; only a running version whose files were ALL withdrawn is warn, and
     # `degraded` is the honest verdict for a server running a release its
     # publisher retracted.
-    for issue in update_check.health_issues():
+    # bug-1002: a whole-store call already demands read on every agent, so it keeps
+    # the install command (the dashboard runs it with no principal).
+    for issue in update_check.health_issues(whole_store=not agent_id):
         issues.append(issue)
         severity_summary[issue["severity"]] += 1
 
@@ -844,8 +848,8 @@ async def do_get_session_findings(
     # literal TRANSPORT_KEY both resolve as undeclared precisely so they cannot mint a
     # bucket of their own; reading the raw argument here let both of them suppress the
     # honesty flag while sharing the bucket with every keyless caller (bug-272).
-    _key, declared = resolve_session_key(session_key)
-    if config.transport() != "stdio" and not declared:
+    key, declared = resolve_session_key(session_key)
+    if config.transport() != "stdio" and key == session.TRANSPORT_KEY:
         delivered["identity_shared"] = True
     delivered["_meta"] = {"server_version": _server_version(), "superauditor": findings_seam.SUPERAUDITOR_VERSION}
     return delivered

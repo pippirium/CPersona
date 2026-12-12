@@ -58,11 +58,16 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 # Mirror conftest's hermetic pins so the capture script gets the same environment
-# the suite runs under. setdefault is idempotent, so importing this from a test
-# (where conftest already ran) changes nothing.
-os.environ.setdefault("CPERSONA_DB_PATH", os.path.join(tempfile.mkdtemp(), "behaviour.db"))
-os.environ.setdefault("CPERSONA_EMBEDDING_MODE", "none")
-os.environ.setdefault("CPERSONA_OPERATING_CONTEXT", "off")
+# the suite runs under. bug-840: assigned, never setdefault, as in conftest. The
+# capture script runs without conftest, so setdefault kept a CPERSONA_DB_PATH
+# exported in the shell and observe()'s reset emptied that store. Under pytest
+# conftest has already pinned scratch values for this process and says so in
+# CPERSONA_TESTS_PINNED_IN; pinning again would move the database path under
+# every test collected after the first module that imports this one.
+if os.environ.get("CPERSONA_TESTS_PINNED_IN") != str(os.getpid()):
+    os.environ["CPERSONA_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "behaviour.db")
+    os.environ["CPERSONA_EMBEDDING_MODE"] = "none"
+    os.environ["CPERSONA_OPERATING_CONTEXT"] = "off"
 
 import numpy as np  # noqa: E402
 
@@ -629,13 +634,63 @@ _KEYS_ADDED_SINCE_GOLDEN = {
 # source's updated_at, as an import has since bug-223. The copied profile's other
 # columns, and every other row both scenarios record, are still compared.
 # Behaviour pinned in tests/test_2611a2_x04.py.
+#
+# ("corpus-nonfinite-recall-scan-shipping-default", ("result", "messages")) --
+# bug-836: the live scan let a NaN-scored row past the similarity floor, where it
+# displaced finite rows and then vanished from the answer; the index supplier
+# already dropped it at the floor. The scan now does the same, so this answer is
+# the one the -index- sibling recorded, and tests/test_2618a2_u05.py compares it
+# with that recorded answer exactly. Every other part of the scenario is still
+# compared here.
+#
+# ("health-clean", ("result", "stats", "db_size_bytes")) and the same key in the
+# other check_health scenarios below, all scoped to one agent -- bug-992: the
+# database file holds every agent's records, so its size is now given to the
+# whole-store call only. The golden recorded the masked sentinel there; every
+# other stats field is still compared, and the absence is pinned in
+# tests/test_270a2_disclosure.py.
 _VALUES_CHANGED_SINCE_GOLDEN = {
     ("health-fix-repairs-warn", ("result", "issues")),
     ("corpus-nonfinite-recall-index", ("result", "built", "bytes")),
     ("corpus-nonfinite-recall-index-shipping-default", ("result", "built", "bytes")),
     ("merge-copy-skip", ("db", "profiles", 0, "updated_at")),
     ("merge-move", ("db", "profiles", 0, "updated_at")),
+    ("corpus-nonfinite-recall-scan-shipping-default", ("result", "messages")),
+    ("corpus-future-timestamp-health", ("result", "stats", "db_size_bytes")),
+    ("corpus-mixed-spellings-health", ("result", "stats", "db_size_bytes")),
+    ("corpus-nonfinite-health", ("result", "stats", "db_size_bytes")),
+    ("corpus-unnormalized-health", ("result", "stats", "db_size_bytes")),
+    ("health-clean", ("result", "stats", "db_size_bytes")),
+    ("health-fix-repairs-warn", ("result", "stats", "db_size_bytes")),
+    ("health-info-only-asymmetry", ("result", "stats", "db_size_bytes")),
+    ("health-warn-degraded", ("result", "stats", "db_size_bytes")),
+    ("perms-corpus-group-world-readable", ("result", "health", "stats", "db_size_bytes")),
+    ("perms-corpus-private", ("result", "health", "stats", "db_size_bytes")),
 }
+
+
+def _recorded_traces_as_v2(obj: Any) -> Any:
+    """A recorded recall trace (trace_version 1) in the layout version 2 returns.
+
+    Version 2 holds each signal's gate threshold once, in `gate.thresholds`, and a
+    decision repeats it only where it differs (docs/RECALL_PROCESS_DESIGN.md §1.2).
+    The recorded thresholds are moved, not changed: every decision still reads the
+    value it was recorded with, so the comparison keeps all of it. Version 2 also
+    cuts numbers to 4 significant digits; that is not applied here, and the
+    comparison allows for it inside a trace instead (test_equivalence_252).
+    """
+    from cpersona.recall_trace import _hoist_thresholds
+
+    if isinstance(obj, dict):
+        out = {k: _recorded_traces_as_v2(v) for k, v in obj.items()}
+        if out.get("trace_version") == 1 and isinstance(out.get("gate"), dict):
+            out["gate"] = json.loads(json.dumps(out["gate"]))
+            _hoist_thresholds(out["gate"])
+            out["trace_version"] = 2
+        return out
+    if isinstance(obj, list):
+        return [_recorded_traces_as_v2(v) for v in obj]
+    return obj
 
 
 def _drop_keys_added_since_golden(obj: Any, recorded: Any = None) -> Any:
@@ -2432,7 +2487,8 @@ def _mask_health_stats(result: dict) -> dict:
     Every OTHER stats field is agent-scoped (bug-058/bug-062) and therefore
     reproducible: `memories`, `episodes`, `profiles`, `pending_tasks`,
     `axes`, and (for a specific agent_id) `agent_memories` /
-    `agent_episodes`. Only db_size_bytes needs masking. Setting it to a
+    `agent_episodes`. Only db_size_bytes needs masking, and since bug-992 only
+    a whole-store call carries it. Setting it to a
     literal sentinel (rather than marking the whole `stats` key volatile
     through Scenario.volatile) keeps the surrounding stats fields pinned:
     the equivalence test compares against the literal, so an unrelated

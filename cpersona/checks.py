@@ -244,6 +244,24 @@ def _note_effect(owner: str, row_id: int, text: str | None) -> None:
         effects.append((owner, row_id, text))
 
 
+async def _carry_declarations(db, agent: str, row_id: int, keep: int) -> None:
+    """Move what is declared about memory `row_id` to the equal row `keep` before a delete.
+
+    The associations follow, and so does the folder filing (bug-815): the delete
+    trigger takes both with the row. The survivor is in the same agent and project,
+    so it can hold the filing; one it already has is kept (OR IGNORE on the key).
+    """
+    await associations.repoint(db, agent, {f"mem:{row_id}": f"mem:{keep}"})
+    await db.execute(
+        "UPDATE OR IGNORE folder_members SET ref = ? WHERE ref = ?", (f"mem:{keep}", f"mem:{row_id}")
+    )
+
+
+def _filed_sql(column: str) -> str:
+    """SQL that is true when the memory whose id is `column` is filed in a folder."""
+    return f"EXISTS (SELECT 1 FROM folder_members WHERE ref = 'mem:' || {column})"
+
+
 # bug-028: the content-rewriting fixers below (annotation/mention/oversized)
 # must NULL the embedding alongside the content edit. The BLOB still encodes the
 # OLD text, and no other fixer repairs a content/embedding mismatch
@@ -277,7 +295,7 @@ async def _rewrite_or_delete_on_collision(db, row_id: int, new_content: str) -> 
             (row_id, new_content),
         )
         if survivor:
-            await associations.repoint(db, survivor[0][1], {f"mem:{row_id}": f"mem:{survivor[0][0]}"})
+            await _carry_declarations(db, survivor[0][1], row_id, survivor[0][0])
         cursor = await db.execute("DELETE FROM memories WHERE id = ? AND locked = 0", (row_id,))
         written = None
     if owner is not None and cursor.rowcount:
@@ -412,8 +430,8 @@ async def check_duplicate_content(db, agent_id: str, fix: bool) -> list[dict]:
         # row is the channel '' copy the group keeps when there is one, and otherwise
         # the copy kept in the deleted row's own channel -- never a sibling channel's
         # copy, which no reader of this row's channel sees. Each keeps a locked copy
-        # first, as the predicate above does. Only rows something declares about are
-        # read.
+        # first, as the predicate above does. Only rows something declares about, or
+        # that are filed in a folder (bug-815), are read.
         for row_id, agent, keep in await db.execute_fetchall(
             "SELECT id, agent_id, (SELECT COALESCE("
             "MIN(CASE WHEN k.channel = '' AND k.locked != 0 THEN k.id END),"
@@ -421,10 +439,11 @@ async def check_duplicate_content(db, agent_id: str, fix: bool) -> list[dict]:
             " MIN(CASE WHEN k.channel = memories.channel AND k.locked != 0 THEN k.id END),"
             " MIN(CASE WHEN k.channel = memories.channel THEN k.id END))"
             " FROM memories k WHERE k.agent_id = memories.agent_id AND k.project_id = memories.project_id"
-            f" AND k.content = memories.content) {surplus} AND {associations.names_memory_sql('memories.id')}",
+            f" AND k.content = memories.content) {surplus}"
+            f" AND ({associations.names_memory_sql('memories.id')} OR {_filed_sql('memories.id')})",
             iso.params,
         ):
-            await associations.repoint(db, agent, {f"mem:{row_id}": f"mem:{keep}"})
+            await _carry_declarations(db, agent, row_id, keep)
         # The same predicate, read under the same transaction just before the
         # DELETE, is the set the DELETE removes (bug-539).
         doomed = []
@@ -1238,6 +1257,20 @@ async def check_null_episode_embedding(db, agent_id: str, fix: bool, embedding_c
     return [issue]
 
 
+def _is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    """Whether `exc` is another connection holding the lock, not a statement failure.
+
+    bug-816: the integrity-check statement takes the write lock, so a writer in
+    another process makes it fail with "database is locked". That is a probe that
+    did not run, never a build without the command; it propagates, and the runner
+    reports the check as crashed instead of the table as healthy.
+    """
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return "locked" in str(exc)
+
+
 async def check_fts_integrity(db, agent_id: str, fix: bool) -> list[dict]:
     """Content-level FTS5 index verification via the ``integrity-check`` command.
 
@@ -1296,12 +1329,17 @@ async def check_fts_integrity(db, agent_id: str, fix: bool) -> list[dict]:
         else:
             try:
                 await db.execute(f"INSERT INTO {fts}({fts}, rank) VALUES('integrity-check', 1)")
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if _is_lock_error(exc):
+                    await _release_probe_transaction()
+                    raise
                 # Enhanced (external-content) form unsupported — structural check only.
                 try:
                     await db.execute(f"INSERT INTO {fts}({fts}) VALUES('integrity-check')")
-                except sqlite3.OperationalError:
+                except sqlite3.OperationalError as exc2:
                     await _release_probe_transaction()
+                    if _is_lock_error(exc2):
+                        raise
                     continue  # the command itself is unavailable on this build
                 except sqlite3.DatabaseError:
                     corrupt = True
@@ -2160,10 +2198,11 @@ def _reencode_json_object(raw) -> str:
 
 async def check_invalid_json(db, agent_id: str, fix: bool) -> list[dict]:
     iso = isolation_where(agent_id=agent_id or None)
-    # bug-380: no guard around the two counts. One guard over both meant a failure
-    # on the second query threw away the corruption the first one had already
-    # counted, and returning [] left the runner nothing to synthesise a
-    # crashed-check finding from either -- the one answer that says nothing true.
+    # bug-380: no guard around the two counts. A failure in either one reaches the
+    # runner, which reports check_crashed for this whole check with the query's
+    # error; a source count already taken is not reported with it. The check never
+    # answers [] for a count it could not run: an empty answer reads as a store with
+    # no corrupt JSON, which is the one answer that says nothing true.
     bad_source = (
         await db.execute_fetchall(
             f"SELECT COUNT(*) FROM memories WHERE json_valid(source) = 0{iso.and_clause}", iso.params
@@ -2978,7 +3017,11 @@ async def check_invalid_source_type(db, agent_id: str, fix: bool) -> list[dict]:
     for row_id, raw in rows:
         try:
             parsed = json.loads(raw) if isinstance(raw, str) else raw
-        except (json.JSONDecodeError, TypeError):
+        # bug-928: json_valid() accepts nesting json.loads on Python 3.11 cannot read (RecursionError).
+        except (json.JSONDecodeError, TypeError, RecursionError):
+            # A row nested deeper than json.loads can read is valid to SQLite, so
+            # invalid_json never reports it; it stays counted here as unmapped
+            # rather than crashing the whole check. For any other parse failure,
             # invalid_json handles the surrounding case; leave the row
             # so that check surfaces it, and don't count it as mapped.
             unmapped += 1
@@ -3152,11 +3195,47 @@ def _without_server_path(text: str, path: str, agent_id: str) -> str:
     """``text`` with ``path`` cut down to its file name for an agent-scoped report.
 
     An OS error carries the path it failed on, so the finding's own message would
-    otherwise put back the path ``_server_path`` left out.
+    otherwise put back the path ``_server_path`` left out. It prints that path
+    through ``repr``, which doubles every backslash (each separator on Windows),
+    so the path is cut in that spelling too (bug-1001).
     """
-    if not agent_id or not path:
+    if not agent_id:
         return text
-    return text.replace(path, os.path.basename(path))
+    return without_host_path(text, path)
+
+
+def without_host_path(text: str, path: str | None) -> str:
+    """``text`` with ``path`` cut down to its file name.
+
+    bug-1001, bug-1011: an OS error quotes the file name with repr(), which doubles
+    every backslash (every Windows path), so that spelling is cut as well as the
+    plain one, each to the name as it spells it.
+    """
+    if not path:
+        return text
+    name = os.path.basename(path)
+    text = text.replace(repr(path)[1:-1], repr(name)[1:-1])  # bug-1001: as an OS error spells it
+    return text.replace(path, name)
+
+
+def _without_server_folder(text: str, agent_id: str) -> str:
+    """``text`` with the database's folder cut away for an agent-scoped report.
+
+    For text no check chose, such as a crashed check's exception (bug-1001): an
+    OS error names the file it failed on, and the files this package places
+    (the database, its sidecars, the index files) sit in the database's folder.
+    A file there is cut to its own name, without the folder's, which is the
+    account's name where the database sits in a home directory; the folder
+    named alone is cut to its name. The full path goes first, so a relative one
+    cannot leave its parents behind.
+    """
+    db = os.path.abspath(config.DB_PATH)
+    folder = os.path.dirname(db)
+    # The folder ending in a separator has an empty name, so a file of it keeps only its own.
+    for path in (db, config.DB_PATH, os.path.join(folder, ""), folder):
+        if path != os.path.dirname(path):  # never the root, whose name is empty
+            text = _without_server_path(text, path, agent_id)
+    return text
 
 
 async def check_operating_context_parse(db, agent_id: str = "", fix: bool = False) -> list[dict]:
@@ -3298,7 +3377,7 @@ async def check_vector_index(db, agent_id: str = "", fix: bool = False) -> list[
     the latency changes, so nothing downstream has a reason to complain. Without
     a line here, an index that died a week ago reads as "somehow not faster".
 
-    Report-only. Three states, deliberately not one:
+    Report-only. Four states, deliberately not one:
 
     - **absent** — the ordinary state before the first build and after a
       deletion, and NOT a defect. Reported as ``info`` only once the corpus is
@@ -3312,7 +3391,7 @@ async def check_vector_index(db, agent_id: str = "", fix: bool = False) -> list[
     - **log refused** — the change log cannot say which rows the file holds have
       changed since the build (bug-514), so every query goes to the scan. ``warn``.
 
-    A fourth line reports a healthy index whose tail has grown past
+    A fifth line reports a healthy index whose tail has grown past
     ``INDEX_TAIL_RATIO``, which is the one form of staleness this design admits.
 
     One index per table, and the same four states for each: the episode scan is
@@ -3341,7 +3420,8 @@ async def check_vector_index(db, agent_id: str = "", fix: bool = False) -> list[
                     "type": "vector_index_unusable",
                     "severity": "warn",
                     "table": table,
-                    "detail": str(exc),
+                    # bug-921: the loader's message begins with the file's full path.
+                    "detail": _without_server_path(str(exc), vector_index.index_path(table), agent_id),
                     "hint": "delete the file; it is a derived artifact and is rebuilt, never repaired",
                 }
             ]
@@ -3573,7 +3653,8 @@ async def check_coarse_index(db, agent_id: str = "", fix: bool = False) -> list[
         issue = {
             "type": "coarse_index_unusable",
             "severity": "warn",
-            "detail": str(exc),
+            # bug-921: the loader's message begins with the file's full path.
+            "detail": _without_server_path(str(exc), coarse_index.index_path("memories"), agent_id),
             "rows_past_window": far_rows,
             "repairable": repairable,
             "hint": hint,
@@ -3739,7 +3820,9 @@ async def check_block_index(db, agent_id: str = "", fix: bool = False) -> list[d
     try:
         index = block_index.cached_block_index()
     except vector_index.IndexUnusable as exc:
-        return [{"type": "block_index_unusable", "detail": str(exc), "repairable": 0, "hint": hint}]
+        # bug-921: the loader's message begins with the file's full path.
+        detail = _without_server_path(str(exc), block_index.index_path(), agent_id)
+        return [{"type": "block_index_unusable", "detail": detail, "repairable": 0, "hint": hint}]
     if index is None:
         return [{
             "type": "block_index_absent",
@@ -4448,7 +4531,9 @@ async def run_health_checks(
                 if effects is not None:
                     del effects[effects_mark:]
             logger.warning("health check %s crashed: %s", check.name, e)
-            found = [{"type": "check_crashed", "check_name": check.name, "detail": str(e), "severity": "warn"}]
+            # bug-1001: the exception's text can name a server path.
+            detail = _without_server_folder(str(e), agent_id)
+            found = [{"type": "check_crashed", "check_name": check.name, "detail": detail, "severity": "warn"}]
         finally:
             if savepoint:
                 # ROLLBACK TO does not pop the savepoint; RELEASE does, on both
@@ -4796,7 +4881,13 @@ async def deep_calibration_staleness(db, agent_id: str, fix: bool) -> dict:
             "runtime_scoring_version": runtime_scoring_version,
             "hint": hint,
         }
-    calibrated_at = state.get("calibrated_at")
+    # bug-611: an agent's own measurement time when the file records one (2.6.18 and
+    # later), else the file's stamp, which older versions restamped on every agent's
+    # calibration and which now records the last global measurement.
+    agent_times = state.get("agent_calibrated_at")
+    calibrated_at = (agent_times.get(agent_id) if isinstance(agent_times, dict) else None) or state.get(
+        "calibrated_at"
+    )
     try:
         age = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(
             calibrated_at

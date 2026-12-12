@@ -79,14 +79,25 @@ def test_an_edit_matching_nothing_is_refused():
 
 def test_edits_apply_in_order_and_leave_everything_else_byte_identical():
     page = PAGE.format(sha=OLD_SHA)
-    updated = translate.apply_edits(
-        page,
-        [{"search": "3 つの retriever が融合ステップに入力を与えます。",
-          "replace": "3 つの retriever が融合ステップに入力を与えます (keyword は 4 本目ではありません)。",
-          "why": "the English gained a parenthetical"}],
-        "docs/x.ja.md",
-    )
+    edits = [
+        {"search": "3 つの retriever が融合ステップに入力を与えます。",
+         "replace": "3 つの retriever が融合ステップに入力を与えます (keyword は 4 本目ではありません)。",
+         "why": "the English gained a parenthetical"},
+        # Anchors on text that only exists once the first edit has been applied.
+        {"search": "(keyword", "replace": "(BM25 keyword", "why": "the parenthetical was refined"},
+    ]
+    try:
+        updated = translate.apply_edits(page, edits, "docs/x.ja.md")
+    except RuntimeError as exc:
+        # Run out of order, the second anchor has nothing to match yet and is refused.
+        pytest.fail(f"the edits were not applied in the order given: {exc}")
     assert "keyword は 4 本目ではありません" in updated
+    # Every edit lands, each on the result of the one before it. A loop that stops after
+    # the first edit still returns a valid page with the parenthetical in it.
+    assert "(BM25 keyword" in updated, "the second edit was dropped"
+    assert updated == page.replace(
+        edits[0]["search"], edits[0]["replace"].replace("(keyword", "(BM25 keyword")
+    )
     # The untouched half is untouched — the property the whole design exists for.
     assert updated.split("## 分離軸")[1] == page.split("## 分離軸")[1]
     assert "{ #retrieval }" in updated, "an explicit heading id was lost"
@@ -149,7 +160,7 @@ def test_an_unreachable_blob_reports_rather_than_translating_the_whole_page():
 # --------------------------------------------------------------------------------------
 
 
-def test_the_checker_reports_what_a_re_sync_needs():
+def test_the_checker_reports_what_a_re_sync_needs(tmp_path):
     """--json is the updater's input: the recorded blob is what makes a targeted edit possible."""
     proc = subprocess.run(
         ["python3", str(ROOT / "scripts" / "check-i18n-drift.py"), "--json"],
@@ -168,6 +179,27 @@ def test_the_checker_reports_what_a_re_sync_needs():
     )
     for finding in payload["stale"]:
         assert set(finding) >= {"translation", "english", "reason", "translated_blob"}
+
+    # This repository's own translations are normally all current, so the loop above
+    # checks nothing. A stale page in a minimal checkout makes the contract observable.
+    english = "# Title\n\nEnglish body, edited since the translation.\n"
+    tree = _tree(
+        tmp_path,
+        {"x.md": english, "x.ja.md": f"<!-- i18n-source: docs/x.md@blob:{OLD_SHA} -->\n\n# T\n"},
+    )
+    proc = _check(tree, "--json")
+    assert proc.returncode == 0, proc.stderr
+    stale = json.loads(proc.stdout)["stale"]
+    assert [f["reason"] for f in stale] == ["stale"]
+    finding = stale[0]
+    assert set(finding) >= {"translation", "english", "reason", "translated_blob"}
+    # The updater fetches this blob and diffs it against the current English. Without
+    # it, or with the current blob in its place, there is no change to isolate and a
+    # re-sync can only re-translate the whole page.
+    assert finding["translated_blob"] == OLD_SHA
+    assert finding["current_blob"] == drift.blob_sha(tree / "docs" / "x.md")
+    assert finding["translation"] == "docs/x.ja.md"
+    assert finding["english"] == "docs/x.md"
 
 
 # --------------------------------------------------------------------------------------
@@ -206,6 +238,117 @@ def test_exhausted_retries_report_the_reason_rather_than_a_generic_failure():
 def test_any_other_terminal_subtype_names_itself():
     with pytest.raises(RuntimeError, match="error_during_execution"):
         translate.extract_edits({"subtype": "error_during_execution"}, "docs/x.md")
+
+
+# --------------------------------------------------------------------------------------
+# --command: a translator other than the Claude Code CLI.
+#
+# Nothing validates such a translator's answer before this script reads it, so the
+# shape check that `--json-schema` did for the CLI is done here, and the same line is
+# held: `{"edits": []}` is an answer, anything without an `edits` list is not.
+# --------------------------------------------------------------------------------------
+
+
+def _translator(tmp_path: Path, answer: str, *, code: int = 0) -> str:
+    """A translator command that records its request and prints ``answer``."""
+    import shlex
+    import sys
+
+    script = tmp_path / "translator.py"
+    script.write_text(
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(tmp_path / 'request.json')!r}).write_text(sys.stdin.read())\n"
+        f"sys.stdout.write({answer!r})\n"
+        f"sys.exit({code})\n"
+    )
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+
+
+def test_the_command_gets_the_system_prompt_the_request_and_the_schema(tmp_path):
+    edit = {"search": "古い文。", "replace": "新しい文。", "why": "mirrors the English edit"}
+    command = _translator(tmp_path, json.dumps({"edits": [edit]}))
+    got = translate.request_edits_via_command(command, "-old\n+new\n", "古い文。\n", "docs/x.md")
+    assert got == [edit]
+    request = json.loads((tmp_path / "request.json").read_text())
+    assert request["system"] == translate.SYSTEM
+    assert request["schema"] == translate.EDITS_SCHEMA
+    assert request["prompt"] == translate.build_prompt("-old\n+new\n", "古い文。\n", "docs/x.md")
+
+
+def test_an_empty_edit_list_from_the_command_is_a_legitimate_answer(tmp_path):
+    command = _translator(tmp_path, '{"edits": []}')
+    assert translate.request_edits_via_command(command, "d", "ja", "docs/x.md") == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "{}",
+        '{"result": "done"}',
+        '{"edits": [], "note": "extra"}',
+        '{"edits": {}}',
+        '[{"search": "a", "replace": "b", "why": "c"}]',
+    ],
+)
+def test_an_answer_without_an_edits_list_is_no_answer_not_an_empty_one(tmp_path, answer):
+    command = _translator(tmp_path, answer)
+    with pytest.raises(RuntimeError):
+        translate.request_edits_via_command(command, "d", "ja", "docs/x.md")
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"search": "a", "replace": "b"},
+        {"search": "a", "replace": "b", "why": "c", "extra": "d"},
+        {"search": "a", "replace": 1, "why": "c"},
+        "search a, replace b",
+    ],
+)
+def test_an_edit_off_the_schema_is_refused(tmp_path, edit):
+    command = _translator(tmp_path, json.dumps({"edits": [edit]}))
+    with pytest.raises(RuntimeError, match="edit 0"):
+        translate.request_edits_via_command(command, "d", "ja", "docs/x.md")
+
+
+def test_text_that_is_not_json_is_reported_with_its_start(tmp_path):
+    command = _translator(tmp_path, "Here are the edits you asked for:")
+    with pytest.raises(RuntimeError, match="did not print one JSON object") as exc:
+        translate.request_edits_via_command(command, "d", "ja", "docs/x.md")
+    assert "Here are the edits" in str(exc.value)
+
+
+def test_main_sends_a_stale_page_to_the_command_and_applies_its_answer(tmp_path, monkeypatch):
+    """End to end through main(): with --command, the Claude Code CLI is never run."""
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "x.md").write_text("Three retrievers feed the fusion step.\n")
+    (tmp_path / "docs" / "x.ja.md").write_text(PAGE.format(sha=OLD_SHA))
+    monkeypatch.setattr(translate, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        translate,
+        "stale_pages",
+        lambda: [{"reason": "stale", "translation": "docs/x.ja.md", "english": "docs/x.md",
+                  "translated_blob": OLD_SHA, "current_blob": NEW_SHA}],
+    )
+    monkeypatch.setattr(translate, "english_at", lambda blob: "Two retrievers feed the fusion step.\n")
+    monkeypatch.setattr(
+        translate, "request_edits", lambda *a, **k: pytest.fail("the Claude Code CLI was called")
+    )
+    edit = {"search": "3 つの retriever", "replace": "三つの retriever", "why": "mirrors the edit"}
+    command = _translator(tmp_path, json.dumps({"edits": [edit]}))
+    monkeypatch.setattr("sys.argv", ["translate-i18n-drift.py", "--command", command])
+    assert translate.main() == 0
+    updated = (tmp_path / "docs" / "x.ja.md").read_text()
+    assert "三つの retriever" in updated and "3 つの retriever" not in updated
+    assert f"docs/x.md@blob:{NEW_SHA}" in updated
+    assert "+Three retrievers" in json.loads((tmp_path / "request.json").read_text())["prompt"]
+
+
+def test_a_failing_command_reports_its_exit_and_both_streams(tmp_path):
+    command = _translator(tmp_path, "quota exhausted", code=4)
+    with pytest.raises(RuntimeError, match="exited 4") as exc:
+        translate.request_edits_via_command(command, "d", "ja", "docs/x.md")
+    assert "quota exhausted" in str(exc.value)
 
 
 # --------------------------------------------------------------------------------------
@@ -406,6 +549,11 @@ def _drift_root(tmp_path, ja_text: str, en_text: str = "# Title\n\nEnglish body.
 
 
 def _run_drift(monkeypatch, root, argv=("check-i18n-drift.py", "--strict")):
+    # The checker collects into module-level lists that main() never clears, and
+    # this module is loaded once for every test here; give each run empty lists
+    # so a finding left by an earlier test cannot decide this one's exit code.
+    monkeypatch.setattr(drift, "findings", [])
+    monkeypatch.setattr(drift, "machine_findings", [])
     monkeypatch.setattr(drift, "ROOT", root)
     monkeypatch.setattr(drift.sys, "argv", list(argv))
     return drift.main()

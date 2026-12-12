@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/getting-started.md@blob:5fbfa31d9000a2c605eb0c6e4fb1569ded3e7ceb -->
+<!-- i18n-source: docs/getting-started.md@blob:ecf24ec04a382ea80e66788a037845c9d230b68f -->
 
 # はじめに
 
@@ -10,7 +10,7 @@
 
 CPersona は [MCP](https://modelcontextprotocol.io/) サーバーです。インストールして
 MCP クライアントの接続先にすれば、クライアントのエージェントは、セッションをまたいで
-残る記憶を扱う `store` / `recall` ツールを使えるようになります。それ以外の構成は何も変わりません。
+残る記憶を扱う `store` / `reconstruct` ツールを使えるようになります。それ以外の構成は何も変わりません。
 
 ## エージェントに任せる { #let-your-agent-set-it-up }
 
@@ -22,19 +22,18 @@ Claude Code か Codex に、[公式サイト](https://cpersona.cloto.dev/ja/#set
 
 自分で進める場合に必要なものは次のとおりです。
 
-- **Python 3.11 以上**
+- **Python 3.11 以上**で、その `sqlite3` モジュールが **SQLite 3.34 以上**を使っていること。
+  全文索引は FTS5 の trigram トークナイザーを使い、これは SQLite 3.34 で入りました。
+  `python3 -c "import sqlite3; print(sqlite3.sqlite_version)"` で確かめられます。
+  それより古い SQLite では、最初の起動が `no such tokenizer: trigram` で止まります。
+  `CPERSONA_FTS_ENABLED=false` にするとその索引を作らなくなり、recall はキーワードの経路を使えなくなります
 - ワンコマンド経路を使うなら **[uv](https://docs.astral.sh/uv/)** (任意。`pip` でも可)
 - MCP クライアント: Claude Desktop、Claude Code、Codex CLI、Cursor、VS Code、
   またはその他の MCP ホスト (手順 3 に各クライアントのエントリがあります)
 
 ## エージェント用のプラグインを入れる (Claude Code と Codex) { #let-the-agent-do-it-claude-code }
 
-このリポジトリは Claude Code と Codex のプラグインの配布元 (marketplace) も兼ねています。
-配布しているプラグインは `cpersona` の 1 つです。中身は 2 つあります。1 つは
-[Agent Skill](https://github.com/Cloto-dev/cpersona/tree/master/plugin/skills/cpersona-memory)
-で、エージェントにインストール手順を案内し、その後 *いつ* store / recall / archive すべきかを教えます。
-もう 1 つは、エージェントが忘れがちな時点で知らせる 3 つのフックです (下の表)。サーバー本体は
-プラグインに入っていません。いつもどおり手順 3 でつなぐので、どの方法で入れてもツールの名前は同じです。
+このリポジトリは Claude Code と Codex のプラグインの配布元 (marketplace) も兼ねており、`cpersona` というプラグインを 1 つ配布しています。このプラグインには 3 つのものが含まれており、1 つ目の skill [`cpersona-memory`](https://github.com/Cloto-dev/cpersona/tree/master/plugin/skills/cpersona-memory) は、エージェントにインストール手順を案内し、その後いつ store / recall / archive すべきかを教えます。2 つ目の skill [`cpersona-onboarding`](https://github.com/Cloto-dev/cpersona/tree/master/plugin/skills/cpersona-onboarding) は、チャットの AI の記憶機能、`MEMORY.md`、Obsidian の vault、ほかの記憶サーバーなど、すでにほかの場所に記憶がある人のためのものです。エージェントにたとえば *「私の記憶を CPersona に取り込んで。」* のように頼むと、記憶を見つけて計画を見せ、元の記憶には手を触れずに CPersona へ移すか索引にします。3 つ目は、エージェントが忘れがちな時点で知らせる 3 つのフックで、詳しくはこの節の下の表にまとめています。なお、サーバー本体はこのプラグインには入っておらず、いつもどおり手順 3 でつなぐため、どの方法で入れてもツールの名前は同じです。
 
 Claude Code (2.1.275 以降) では、次の 1 行で入ります。
 
@@ -87,15 +86,16 @@ agent_id を名指します。使われるのはプラグインの `agent_id` �
 残すなら、重なるプラグインのフックを `CPERSONA_HOOKS_DISABLE` で止めます。ツールの名前 (`mcp__cpersona__*`)
 を使うフックや設定は、どちらでもそのまま動きます。プラグインはサーバーを含まないので、ツールの名前は変わりません。
 
-skill だけなら、フックなしでも配っています。ほかのクライアントで使う時や、手で写す時に使ってください。
+2 つの skill は、フックなしでも配っています。ほかのクライアントで使う時や、手で写す時に使ってください。
 
 ```bash
 # PyPI からインストール済みなら、skill は wheel の中にあります (clone 不要):
-python -c "import cpersona,pathlib,shutil; s=pathlib.Path(cpersona.__file__).parent/'skills'/'cpersona-memory'; shutil.copytree(s, pathlib.Path.home()/'.claude/skills/cpersona-memory', dirs_exist_ok=True)"
+python -c "import cpersona,pathlib,shutil; d=pathlib.Path(cpersona.__file__).parent/'skills'; [shutil.copytree(d/n, pathlib.Path.home()/'.claude/skills'/n, dirs_exist_ok=True) for n in ('cpersona-memory','cpersona-onboarding')]"
 
 # uvx (隔離環境) で動かしている、またはまだ入れていない場合:
-git clone --depth 1 https://github.com/Cloto-dev/cpersona.git /tmp/cpersona
-mkdir -p ~/.claude/skills && cp -r /tmp/cpersona/plugin/skills/cpersona-memory ~/.claude/skills/
+d=$(mktemp -d)  # /tmp の決まった名前ではなく、自分だけが使える新しいフォルダー
+git clone --depth 1 https://github.com/Cloto-dev/cpersona.git "$d/cpersona" &&
+  mkdir -p ~/.claude/skills && cp -r "$d/cpersona/plugin/skills/cpersona-memory" "$d/cpersona/plugin/skills/cpersona-onboarding" ~/.claude/skills/
 ```
 
 以下の手動手順は、それ以外のクライアント向け、および手で設定したい人向けです。
@@ -133,13 +133,13 @@ cd cpersona
 docker build -t cpersona .
 
 docker volume create cpersona-data
-docker run -d --name cpersona -p 8402:8402 \
+docker run -d --name cpersona -p 127.0.0.1:8402:8402 \
   -e CPERSONA_AUTH_TOKEN="$(openssl rand -hex 32)" \
   -v cpersona-data:/data cpersona
 ```
 
 イメージは公開していないので、ビルドは手元で行ってください。動かす前に知っておく
-ことが 3 点あります。
+ことが 4 点あります。
 
 - **このイメージが提供するのは Streamable HTTP トランスポート** (8402) です。
   MCP クライアントがサブプロセスとして起動する stdio の形にするには、`-i` を付けて
@@ -148,6 +148,10 @@ docker run -d --name cpersona -p 8402:8402 \
 - **`CPERSONA_AUTH_TOKEN` が無いと起動しません**。公開したコンテナポートは、
   プロセスがバインドした先へそのまま転送します。コンテナ内でバインドしていても、
   コンテナ外から届かないことにはなりません。
+- **ポートは 127.0.0.1 にだけ公開します。通信は暗号化されない HTTP です**。
+  リクエストごとの bearer トークンも、リクエストと応答に含まれる記憶も、そのまま
+  ネットワークを流れます。ほかの機械からつなぐ時は、TLS を終端するリバースプロキシを
+  ポートの前に置き、クライアントにはプロキシの `https://` のアドレスを指定してください。
 - **記憶はコンテナではなくボリュームに保存されます**。データベースの置き場所は `/data` です。
   ここに何もマウントしないと、コンテナを置き換えた時点で記憶はすべて失われます。
   名前付きボリューム (上記) はそのまま動きます。ホストのディレクトリを bind mount
@@ -167,15 +171,18 @@ CPERSONA_EMBEDDING_URL=http://<host>:8401/embed` を渡してください。
 
 ```bash
 export CPERSONA_AUTH_TOKEN=$(openssl rand -hex 32)
-docker compose run --rm embedding cembedding-download-model --model jina-v5-nano
+docker compose run --rm embedding cembedding-download-model --model bge-m3
 docker compose up -d
 ```
 
 真ん中の行は飛ばさないでください。これが無いと、embedding サーバーは最初の
-リクエストで重み (このモデルで約 800 MB) を取りに行きます。その間ポートは接続を
+リクエストで重み (このモデルで約 550 MB) を取りに行きます。その間ポートは接続を
 受け付けますが、応答はできません。先にボリュームへダウンロードしておけば、原因の分からない
 タイムアウトではなく、待っていればよい 1 つの手順になります。
 
+CPersona のポートは 127.0.0.1 にだけ公開します。サーバーが暗号化されない HTTP で
+通信するためです。ほかの機械からつなぐ時は、ポートを広く公開するのではなく、TLS を
+終端するリバースプロキシを前に置いてください。
 embedding のポートは公開しません。CPersona は compose が作るネットワーク越しに
 接続し、それ以外からつなぐ必要はありません。イメージはどちらも手元でビルドし、
 embedding サーバーはリビジョンで固定してあるので、後日ビルドしても同じ組み合わせになります。
@@ -251,22 +258,30 @@ CPersona が読むのは **`embeddings`** だけです。`dimensions` はリフ�
 
 ### リファレンス実装 { #the-reference-server }
 
-[CEmbedding](https://github.com/Cloto-dev/CEmbedding) (MIT) は jina-v5-nano を
+[CEmbedding](https://github.com/Cloto-dev/CEmbedding) (MIT) は bge-m3 を
 オンデバイス (CPU) で動かし、このとおりのエンドポイントを公開します。
 
 ```bash
 # モデルを ./data/models にダウンロード
-uvx --from "cembedding[onnx]" cembedding-download-model --model jina-v5-nano
+uvx --from "cembedding[onnx]" cembedding-download-model --model bge-m3
 
 # サーバーを起動 (カレントディレクトリの ./data/models を読みます)
-EMBEDDING_PROVIDER=onnx_jina_v5_nano uvx --from "cembedding[onnx]" cembedding
+EMBEDDING_PROVIDER=onnx_bge_m3 uvx --from "cembedding[onnx]" cembedding
 ```
 
 `pip install "cembedding[onnx]"` で PATH に入れて
-`cembedding-download-model --model jina-v5-nano` → `cembedding` としても同じです。
+`cembedding-download-model --model bge-m3` →
+`EMBEDDING_PROVIDER=onnx_bge_m3 cembedding` としても同じです。
 ソースチェックアウトからなら、同じ 2 手順は
-`python -m cembedding.download_model --model jina-v5-nano` と
-`python -m cembedding` です。
+`python -m cembedding.download_model --model bge-m3` と
+`EMBEDDING_PROVIDER=onnx_bge_m3 python -m cembedding` です。プロバイダは毎回指定してください。
+指定せずに起動したサーバーは、いまダウンロードしたものとは別のモデルを返します。
+
+`onnx_bge_m3` は bge-m3 の int8 の ONNX 変換
+([Xenova/bge-m3](https://huggingface.co/Xenova/bge-m3)、約 550 MB、1024 次元) を
+読み込みます。Apple Silicon では `mlx_bge_m3` と `auto_bge_m3` が bge-m3 を MLX の
+fp16 で動かし、こちらのほうが速く動きます。ただしベクトルは ONNX のものと違うので、
+1 つのストアではどちらか一方だけを使ってください。
 
 いずれの場合も
 `HTTP embedding endpoint started on http://127.0.0.1:8401/embed`
@@ -277,11 +292,6 @@ curl -s http://127.0.0.1:8401/embed \
   -H 'content-type: application/json' \
   -d '{"texts":["hello world"]}' | head -c 200
 ```
-
-CPersona の既定値は jina-v5-nano (768 次元) に合わせて調整されています。契約を
-満たす他のサーバーでも動きます。実測値が公開されているモデルは
-[`benchmarks/`](https://github.com/Cloto-dev/cpersona/blob/master/benchmarks/README.md)
-にあります。
 
 CPersona が必要とするのは URL だけです。ただし、**参照サーバーをどう監視下で動かすか
 は重要**で、そのまま起動するやり方では動きません。
@@ -304,6 +314,38 @@ stdin を開いたままにしてください。サービスマネージャの�
 動きます。ただし REST `/embed` の**代わりに** MCP エンドポイントを提供するため、
 `/embed` に POST する CPersona の `http` モードでは選択肢になりません。
 
+### どのモデルを使うか { #which-model }
+
+推奨するモデルは bge-m3 です。MIT ライセンスで、多言語に対応しています。2.6.16 までの
+このページは jina-v5-nano を推奨していましたが、そのライセンス
+([CC BY-NC 4.0](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano-retrieval))
+は商用での利用を認めていません。推奨を替えた理由はライセンスで、2 つのモデルの精度の差は
+主張しません。
+
+小さな機械なら、all-MiniLM-L6-v2 (`--model miniml`、`EMBEDDING_PROVIDER=onnx_miniml`。
+Apache 2.0、384 次元) がずっと小さく済みます。ただし英語専用のモデルです。
+
+CPersona は想起のしきい値をストアごとに、つないだモデルに合わせて較正します。保存済みの
+ベクトルの次元が変わったときは、起動時に較正し直します。契約を満たす他のサーバーでも
+動きます。実測値が公開されているモデルは
+[`benchmarks/`](https://github.com/Cloto-dev/cpersona/blob/master/benchmarks/README.md)
+にあります。
+
+### jina-v5-nano のストアを移す { #moving-from-jina }
+
+jina-v5-nano のベクトル (768 次元) は、bge-m3 のベクトル (1024 次元) と比べられません。
+自動では切り替わりません。ストアは、URL が指すサーバーを使い続けます。移す手順は次のとおりです。
+
+1. 上の手順で bge-m3 のサーバーを起動し、`CPERSONA_EMBEDDING_URL` をそこに向けて
+   CPersona を再起動します。
+2. `check_health(fix=true)` を実行します。`embedding_dimension_mismatch` を報告し、
+   768 次元のベクトルを消して、その行を bge-m3 で埋め込み直します。1 回の実行で
+   埋め込み直すのは、テーブルごとに `CPERSONA_REEMBED_ROW_CAP` (5,000) 行までです。
+   埋め込みのない行が無くなるまで、繰り返し実行してください。
+3. `calibrate_threshold` を実行します。
+
+埋め込み直すまでの行は、キーワード検索でだけ想起されます。
+
 ## 3. MCP クライアントに登録する { #3-register-cpersona-with-your-mcp-client }
 
 どのクライアントも起動するプロセスは同じで、コマンド `uvx`、引数 `cpersona`、
@@ -311,7 +353,8 @@ stdin を開いたままにしてください。サービスマネージャの�
 
 先に絶対パスの `CPERSONA_DB_PATH` を決めてください。例が
 `/home/you/.claude/cpersona.db` を使っているのは、Claude 利用者ならそのディレクトリが
-既にあるからです。絶対パスなら何でも構いません。
+既にあるからです。絶対パスなら何でも構いません。パスは省略せずに書いてください。
+クライアントはシェルを通さずにサーバーを起動するので、`~` や `$HOME` は展開されません。
 
 | クライアント | エントリの置き場所 | 形 | ここで確認 |
 | --- | --- | --- | --- |
@@ -441,15 +484,22 @@ Codex はサーバーごとにツールを拒否リストにできます (同じ
 >
 > …そして新しいセッションで: 「デプロイ手順について何か言っていたよね?」
 
+新規インストールでは、エージェントに 6 つのツールと 3 つのゲートウェイが表示されます。
+このページにあるそれ以外のツールは、すべて同じ名前でゲートウェイの操作になります。
+`check_health` は `read_ops(op="check_health", args={...})` で、修復は
+`destructive_ops` の `repair_health` です。既に使っていたストアは、ツールの
+一覧をすべてそのまま保ちます。どちらにするかは
+[`CPERSONA_TOOL_SURFACE`](configuration.md#core-settings) で選びます。
+
 コーパスが実運用に入ったら、一度は走らせておきたい確認が 2 つあります。
 
 - `check_health`: 登録された検査の一覧 (レジストリ) に沿ったヘルスチェック。判定は `status`、検出項目は
   重大度つき (`critical` / `warn` / `info`) で、`check_health(fix=true)` が機械的な
   ものを修復します。
-- recall 応答に `advisory` フィールドが出ていないか。これはベクトル検索が寄与
-  していないという報告です。理由は重大度で区別します。`hint` は埋め込みが未設定
-  (`mode=none`) であること、fault は設定済みのエンドポイントが応答しなくなった
-  ことを意味します。
+- `reconstruct` と `recall` の応答に `advisory` フィールドが出ていないか。これは
+  ベクトル検索が寄与していないという報告です。理由は重大度で区別します。`hint` は
+  埋め込みが未設定 (`mode=none`) であること、fault は設定済みのエンドポイントが
+  応答しなくなったことを意味します。
   [埋め込みサーバーの死活検知](operations.md#detecting-a-dead-embedding-server)
   を参照してください。
 
@@ -482,13 +532,14 @@ Codex はサーバーごとにツールを拒否リストにできます (同じ
 skill 側にあり、このコピーは CI でそれと照合されます。
 
 ```markdown
-<!-- BEGIN cpersona-policy v5 (managed by the cpersona-memory skill; re-run the skill to update) -->
+<!-- BEGIN cpersona-policy v6 (managed by the cpersona-memory skill; re-run the skill to update) -->
 ## CPersona memory policy
 
-Use the CPersona MCP tools proactively with `agent_id="<AGENT_ID>"` — never wait to be asked.
+Use the CPersona MCP tools proactively with `agent_id="<AGENT_ID>"` — never wait to be asked. A tool
+your list does not show is an operation of `read_ops`, `write_ops` or `destructive_ops`, same name.
 
 **Session start** → `reconstruct(agent_id, query="<opening-topic keywords>")` before the first
-substantive action; with no topic yet, `recall(agent_id, query="", limit=10)` for the latest.
+substantive action; with no topic yet, `query=""` returns the latest memories, newest first.
 `deep=true` when the first pass comes back thin. Skip only for trivial one-shot questions.
 
 **Answering from memory** → `reconstruct(agent_id, query)`, not `recall`: 10 items by default, each
@@ -509,8 +560,8 @@ turns>, summary=…, keywords=…, resolved=…)`, computing `summary` and `keyw
 **"Don't save this" / benchmark sessions** → `pause_persistence(ttl_seconds=1800)`;
 `resume_persistence()` (or TTL expiry) restores. Reads still answer, minus the writes inside them.
 
-**Degraded mode** — if a `recall` response carries an `advisory` field, surface it to the user
-and follow its runbook. Never quietly serve keyword-only recall.
+**Degraded mode** — if a `reconstruct` or `recall` response carries an `advisory` field, surface it
+to the user and follow its runbook. Never quietly serve keyword-only recall.
 
 **Quality** — recall feels off → `set_recall_precision` (strict/balanced/lenient), the one policy
 knob; after large corpus changes `calibrate_threshold(agent_id)`; monthly `check_health(agent_id, fix=true)`.
@@ -518,9 +569,8 @@ knob; after large corpus changes `calibrate_threshold(agent_id)`; monthly `check
 **If this client keeps a memory file that loads every session** (Claude Code's `MEMORY.md`), use it
 as the deterministic index over this store: one line per memory — `- <slug> — <the sentence that
 changes behaviour>` — with the body stored here under the id `memory-index:<slug>` and content
-starting `[<slug>]`, so a line tells you what to `recall`. Recall is ranked and may not surface a
-memory; the index always arrives. Its size cap fails **silently** when exceeded, so consolidate at
-80%, not at the limit. Never migrate existing memories into this store without asking first.
+starting `[<slug>]`, so a line tells you what to `recall`. Its size cap fails **silently** when
+exceeded, so consolidate at 80%. Never migrate existing memories into this store without asking.
 
 Details, setup, and troubleshooting: the `cpersona-memory` skill.
 <!-- END cpersona-policy -->

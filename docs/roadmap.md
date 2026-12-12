@@ -120,7 +120,9 @@ and chain nodes need them; restructuring is not planned.
   layers help a weak embedding model a lot and a strong one barely, and that
   the fixed-weight fusion cannot tell which case it is in. The goal is a
   fusion whose behaviour follows the model, the corpus and the query rather
-  than a constant.
+  than a constant. It did not ship in 2.6: the line closed this condition with
+  its reasons, and the design carries to a later line with its success
+  condition unchanged ([progress](PROGRESS_2_6.md)).
 - **Associative memory** — a declared graph layer: registered terms with
   aliases, and subject–predicate–object relations that the *agent* asserts and
   the server stores and walks. It is deterministic by design. Fuzzy expansion
@@ -139,7 +141,10 @@ and chain nodes need them; restructuring is not planned.
   measurement.
 - **Fusion depth separated from response size** — asking for five results
   today also fuses only five candidates per retriever, which measurably costs
-  accuracy. Depth becomes its own knob, and `limit` means what it says.
+  accuracy. Depth became its own knob in 2.6 (`CPERSONA_RECALL_DEPTH_FLOOR`).
+  A registered sweep found no gain from a deeper fusion at ten rows, so its
+  default keeps the 2.5 coupling, and `limit` still sets the depth unless the
+  knob is raised.
 - **Overflow chains** — the embedding window is shorter than the longest
   memory, so a long record's tail is invisible to vector search. Records past
   the window split into chained nodes that each carry their own embedding, and
@@ -156,10 +161,12 @@ and chain nodes need them; restructuring is not planned.
   candidates deterministically and hands the agent a brief; the agent (or a
   sub-agent it chooses) judges; a separate tool applies the verdict as an
   explicit, validated operation. This keeps the no-model rule while letting
-  maintenance use one.
+  maintenance use one. Not built in 2.6; it carries to a later line.
 
-Also at the start of this line, because it breaks more than one consumer: the
-MCP SDK 2.0 migration of the shared vendored layer. (The native
+Planned for the start of this line, because it breaks more than one consumer,
+and not done: the MCP SDK 2.0 migration of the shared vendored layer. The
+package still requires an `mcp` release below 2.0, and the migration carries
+to a later line. (The native
 `{attempted, ok, error}` outcome for embedding calls, once listed here, shipped
 in 2.5 as an additive second method that left the existing return type
 untouched.)
@@ -169,23 +176,39 @@ Go index service — is written down in the
 [line's page](RELIABLE_RECALL_2_6.md#10-what-done-means); how far each
 condition has come is on [its progress page](PROGRESS_2_6.md).
 
-### 2.7 — memory intelligence
+### 2.7 — one resident service, then memory intelligence
 
-**Purpose.** Make the server able to say how much a memory should be trusted,
-and how it changed. 2.6 builds the recall process; 2.7 gives it the signals it
-lacks: confidence with evidence weighting, correction and contradiction
-handling, temporal state and history, forgetting and retention policy,
-feedback on what a recall was used for, and control of quality degradation as
-the corpus grows.
+**Purpose.** Make CPersona one service on the user's machine, with MCP as one
+of its entrances. Today every MCP client that starts the server over stdio
+starts a process of its own, so one database can have several writers, each
+with its own caches and calibration, and the dashboard reads the SQLite file
+directly. In 2.7.0 a resident service — the server that already runs over
+HTTP — holds the database and answers a versioned API. The stdio entrance
+relays to it, starting it when it is not running, and the dashboard is a
+client of the same API, so one path handles every request.
 
-Each of these becomes a cue the recall process can follow. The canonical
-account of the line — the five items, the design question in each, what is
-still open, and what "done" means — is
-[Memory Intelligence — the 2.7 line](MEMORY_INTELLIGENCE_2_7.md). This section
-is the index of it.
+**What it may break.** The tool contract, through the pre-release ladder:
+`open_dashboard`, deprecated in 2.6.16, is removed. The path on which a stdio
+server answers requests itself is replaced by the relay, on one condition: a
+user's existing MCP configuration keeps working without being edited. Not the
+database schema: a 2.6 database is used as it is, as the rule above requires.
+Not the remote HTTP transport or OAuth.
 
-Nothing in this line is implemented or measured yet. Its page is design, and
-says so where a question is undecided.
+**Still open.** Whether some environments cannot run a resident process — a
+client's sandbox, a container, a CI job. If they exist, the stdio entrance
+keeps answering on its own there, and the line has two paths again; that is
+measured before the design is fixed.
+
+**Memory intelligence follows in 2.7.x.** Confidence with evidence weighting,
+correction and contradiction handling, temporal state and history,
+forgetting and retention, feedback on what a recall was used for, and control
+of quality degradation as the corpus grows: each becomes a cue the recall
+process can follow. The canonical account — the five items, the design
+question in each, and what "done" means — is
+[Memory Intelligence — the 2.7 line](MEMORY_INTELLIGENCE_2_7.md).
+
+Nothing in this line is released yet, and work on it starts once 2.6 has
+closed.
 
 ### 2.8 — a candidate, not a line
 
@@ -270,7 +293,7 @@ when its precondition is missing.
 | 0 | Full scan of embeddings read from SQLite | the baseline |
 | 1 | Chunked exact scan — bounded peak memory | shipped in 2.5 |
 | 2 | Exact float32 contiguous index beside the database — no approximation, several times faster | shipped in 2.5 |
-| 3 | Binary coarse candidates + exact re-rank — the first Go component, a sidecar process, and the first rung that needs a degradation gate | designed; triggers at roughly a million rows |
+| 3 | Binary coarse candidates + exact re-rank — a one-bit index beside the contiguous one, and the first rung that needs a degradation gate | shipped in 2.6.2 in Python, off by default ([design](BINARY_COARSE_SEARCH_DESIGN.md)); the Go sidecar it was first planned as is not built |
 | 4 | Approximate nearest neighbour | opt-in, or the dedicated embedding service |
 | 5 | The lexical layer's cost, which grows with matched rows rather than corpus size | under measurement |
 

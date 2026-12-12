@@ -118,16 +118,61 @@ def test_section_heading_label_is_covered_too(site):
     assert module.main() == 1
 
 
-def test_non_strict_reports_without_failing(site):
+def test_non_strict_reports_without_failing(site, capsys, monkeypatch):
     """Local mode: the same findings, exit 0, for working on a page pre-translation."""
-    module, _, docs, _ = site
+    module, _, docs, mkdocs = site
     (docs / "new.md").write_text("# new\n")
+    assert module.main() == 1
+    strict = capsys.readouterr()
     module.sys.argv = ["check-i18n-coverage.py"]
     assert module.main() == 0
+    local = capsys.readouterr()
+
+    # Exit 0 alone cannot tell "reported and let through" from "saw nothing":
+    # a local run that swallowed its findings would also print OK and return 0.
+    warnings = [line for line in local.out.splitlines() if line.startswith("::warning ")]
+    assert len(warnings) == 1
+    assert "docs/new.md" in warnings[0]
+    assert "has no Japanese translation" in warnings[0]
+    assert "i18n coverage: OK" not in local.out
+    # Local mode only softens the level: an ::error here would fail a CI step
+    # that runs the check as advisory.
+    assert "::error " not in local.out
+    # The same findings as --strict, line for line, with only the level changed.
+    errors = [line for line in strict.out.splitlines() if line.startswith("::error ")]
+    assert [w.replace("::warning ", "::error ", 1) for w in warnings] == errors
+    assert local.err == strict.err
+
+    # The nav half reports in local mode too: a local run that kept the page
+    # finding but dropped the untranslated nav label would still exit 0 with one
+    # warning, and the English label would only surface once CI ran --strict.
+    mkdocs.write_text(
+        "".join(
+            line
+            for line in MKDOCS.splitlines(keepends=True)
+            if not line.startswith("            Guide:")
+        )
+    )
+    assert module.main() == 0
+    local = capsys.readouterr()
+    monkeypatch.setattr(module.sys, "argv", ["check-i18n-coverage.py", "--strict"])
+    assert module.main() == 1
+    strict = capsys.readouterr()
+
+    warnings = [line for line in local.out.splitlines() if line.startswith("::warning ")]
+    assert len(warnings) == 2
+    assert "docs/new.md" in warnings[0]
+    assert "nav label 'Guide' has no entry under nav_translations" in warnings[1]
+    assert "::error " not in local.out
+    errors = [line for line in strict.out.splitlines() if line.startswith("::error ")]
+    assert [w.replace("::warning ", "::error ", 1) for w in warnings] == errors
+    assert local.err == strict.err
 
 
-def test_the_real_tree_is_covered():
+def test_the_real_tree_is_covered(monkeypatch):
     """The repository itself passes — the gate is wired to a tree, not to a fixture."""
     module = _load()
-    module.sys.argv = ["check-i18n-coverage.py", "--strict"]
+    # module.sys is the process-wide sys: a bare assignment would leave --strict
+    # in sys.argv for every test that runs after this one.
+    monkeypatch.setattr(module.sys, "argv", ["check-i18n-coverage.py", "--strict"])
     assert module.main() == 0

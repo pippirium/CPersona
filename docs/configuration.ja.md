@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/configuration.md@blob:49df6215e2a97df1d45f129580548e398b40c130 -->
+<!-- i18n-source: docs/configuration.md@blob:f4caa25f6e7766c8c1cda99d9e6b06cb8f99fac0 -->
 
 # 設定リファレンス
 
@@ -33,9 +33,15 @@
 | `CPERSONA_FTS_ENABLED` | `true` | 起動時に全文 (キーワード) 索引を作る。`false` では索引を持たないデータベースに索引を作らないため、その上の recall にはキーワード経路がありません。`true` に戻すと、次の起動で索引を作り、保存済みの行から埋めます。すでにある索引を消すことはありません |
 | `CPERSONA_LOGICAL_DIRECTORY` | `false` | 2.6 系での試験。`true` にすると、`list_memories` が `path` を受け取り、記録を読み取り専用のフォルダの階層として 1 段ずつ返す。階層は エージェント、project、channel、記録の時刻の UTC の年と月の順で、各フォルダに記憶とエピソードの件数を、月のフォルダに ref を出す。保存も移動も絞り込みもせず、想起は変わらない。`false` ではツールの定義も応答も今までどおり |
 | `CPERSONA_DECLARED_FOLDERS` | `false` | `true` にすると、エージェントが project の下にフォルダを宣言し、各記憶とエピソードをそのどれか 1 つに入れられる。`store` が `folder` を受け取り、`organize_folders` ツールがフォルダの作成・名前の変更・移動・削除と、記録の出し入れをする。`list_memories` は `view: "folders"` で、`path` ([エージェント, project, フォルダ, ...]) のフォルダを開く。`recall` と `reconstruct` は `include_folders: true` で各記録のフォルダを返す。フォルダは答えを切り詰めた後で足し、mode の上限の外に置く (`folder_tokens`)。フォルダは分類するだけで絞り込まない。どの検索もフォルダを読まず、記録の行は書き換えないので、ロックした記録も入れられる。`check_health` に `folder_unfiled` (info) と `folder_integrity` が加わる。`false` ではどのツールの定義も応答も今までどおりで、2 つのテーブルはどちらでも作られ、空のまま |
-| `CPERSONA_DASHBOARD` | `true` | `open_dashboard` ツールを登録する。エージェントはこのツールで、このサーバーが使っているデータベースの読み取り専用の[ダッシュボード](operations.md#the-dashboard)を開き、人にアドレスを渡す。既定では stdio のトランスポートの時だけ登録する。HTTP ではページがサーバー自身のループバックで開き、人の手が届かないので、`CPERSONA_DASHBOARD_REMOTE` が on の時だけ登録する。`false` でツールの定義を消す。`cpersona dashboard --db <path>` はどちらでも使える |
-| `CPERSONA_DASHBOARD_REMOTE` | `false` | `true` で、HTTP のトランスポートが `/dashboard/` の下で[ダッシュボード](operations.md#the-dashboard)を配る。ページは、`open_dashboard` が認証を通ったクライアントに返す 1 回限りのリンクで開き、そのクライアントが読めるエージェントの分だけを見せる。`CPERSONA_DASHBOARD_PUBLIC_URL` が要る。stdio では効かない |
+| `CPERSONA_TOOL_SURFACE` | 未設定 | `tools/list` が見せるツール。`default` は 6 つのツール (`store`・`reconstruct`・`get_contents`・`archive_episode`・`update_memory`・`delete_memory`) と 3 つのゲートウェイ (`read_ops`・`write_ops`・`destructive_ops`) を見せる。ゲートウェイはそれ以外のすべてのツールを同じ名前の操作として実行する (`read_ops(op="list_memories", args={...})` のように呼ぶ)。ゲートウェイは操作ができることで分かれているため、破壊的な呼び出しの前に確認を求めるホストでも、読み取りの前には確認が入らない。`read_ops(op="describe", args={"op": "<name>"})` は操作の完全な説明と引数を返す。`full` はすべてのツールをそれぞれの名前で見せ、ゲートウェイは出さない。未設定なら、このバージョンが作るストアは `default` になり、すでに使われていたストアは `full` のままになる。そのストア向けに書かれた指示がツールを名前で呼んでおり、クライアントは一覧に出ているツールしかモデルに呼ばせないため。そのようなストアでは 1 日 1 回、recall の応答に切り替えられる旨の `suggestion` が付き、どちらかの値を設定すると止まる。クライアントは自身の MCP エントリの `env` にこの値を設定し、その中継がリクエストごとに送るため、1 つのストアを使う 2 つのクライアントで異なる値を使える。何も送らないクライアントにはサーバー自身の値が使われる。`default` の一覧では `check_health`・`deep_check`・`check_update` は読み取りだけを行い、`fix` と `apply` を拒否する。修復やインストールには `destructive_ops` の下の `repair_health`・`repair_deep_check`・`apply_update` を使う |
+| `CPERSONA_DASHBOARD` | `true` | ツールとともに非推奨で、ツールは 2.7 で外す (`cpersona dashboard` なら、エージェントなしでダッシュボードを開ける)。`open_dashboard` ツールを登録する。エージェントはこのツールで、このサーバーが使っているデータベースの読み取り専用の[ダッシュボード](operations.md#the-dashboard)を開き、人にアドレスを渡す。既定では stdio のトランスポートの時だけ登録する。HTTP ではページがサーバー自身のループバックで開き、人の手が届かないので、`CPERSONA_DASHBOARD_REMOTE` が on の時だけ登録する。`false` でツールの定義を消す。`cpersona dashboard --db <path>` はどちらでも使える |
+| `CPERSONA_DASHBOARD_REMOTE` | `false` | `true` で、HTTP のトランスポートが `/dashboard/` の下で[ダッシュボード](operations.md#the-dashboard)を配る。ページは、`open_dashboard` が認証を通ったクライアントに返す 1 回限りのリンクで開き、そのクライアントが読めるエージェントの分だけを見せる。同じ設定で、Bearer トークンを持つ呼び出し側へ `/api/v1/` の下で[読み取り API](LOCAL_SERVICE_DESIGN.md#the-read-api)も配る。読める範囲は同じになる。ダッシュボードには `CPERSONA_DASHBOARD_PUBLIC_URL` が要るが、読み取り API には要らない。stdio では効かない |
+| `CPERSONA_DASHBOARD_SESSION_KEY` | *(未設定)* | リモートのダッシュボードのセッションの Cookie に署名する秘密の値。未設定なら、初めて使う時に、サーバーがデータベースの横のファイル (`<名前>-dashboard.key`、所有者だけが読める) に作る。この値を変えるか、そのファイルを消すと、すべてのセッションが終わる |
 | `CPERSONA_DASHBOARD_PUBLIC_URL` | *(未設定)* | 人がこのサーバーに届くアドレス。リモートのダッシュボードのリンクはこのアドレスで始まる (例: `https://memory.example.com`)。ダッシュボードのセッションの Cookie は Secure なので、https か、localhost の http でなければならない |
+| `CPERSONA_DASHBOARD_STORES_PATH` | `~/.cpersona/` の `stores.json` | サーバーが起動した時に、開いたデータベースの場所を書き足す一覧。端末やショートカットから実行した `cpersona dashboard` は、ここから最後に使われたデータベースを開く。[手元のサービス](LOCAL_SERVICE_DESIGN.md)は実行に使っているストアの設定 (API キーを含む) も書き足すので、動いているサービスが見つからない時、ダッシュボードはその設定でサービスを起動する。書くのはパス・時刻・その設定で、本人だけが読める。設定はこのユーザーの非公開ファイルからだけ、ストアの設定名に限って読み戻す。一覧がそのファイルでない時、ダッシュボードは理由を示して止まる。`~` は展開されます |
+| `CPERSONA_DASHBOARD_STORES` | `true` | `false` にすると、サーバーは開いたデータベースの場所を、手元のサービスは自身の設定を、その一覧に書き足さなくなる。すでにある一覧は読むので、`--db` を付けない `cpersona dashboard` はそこにあるデータベースを開き、一覧が空なら `--db` を求める。設定が書かれていなければ、動いているサービスが見つからない時、ダッシュボードは自分でデータベースファイルを読む。 |
+| `CPERSONA_RECALL_LOG` | `false` | `true` にすると、`recall` と `reconstruct` の呼び出しごとに、そのトレース (参照・順位・スコア・理由。保存した本文は含まない) を、時刻・範囲・質問の文・返した参照と一緒に、ストアの横のファイル (`<db>.recall-log.db`、本人だけが読める) に圧縮して残す。ほかでは保存しない質問の文が残る。永続化を止めたセッションは何も書かない。呼び出し側が受け取る応答は変わらない。12,000 行のストアで測ると、有効にした想起は 2 割ほど長くかかった |
+| `CPERSONA_RECALL_LOG_SIZE` | `200` | 想起の記録に残す、新しい順の呼び出しの数 (1 以上)。新しい行を書くたびに、古い行を消す |
 | `CPERSONA_FOLDER_MAX_DEPTH` | `6` | project の下に置けるフォルダの段の数 (1〜16)。下げても、それより深いフォルダは読めるまま残る。上限より下への新しいフォルダと記録の出し入れは拒まれ、`folder_integrity` が上限を超えたフォルダを挙げる |
 | `CPERSONA_RECALL_MODE` | `rrf` | recall の融合戦略 (`rrf` / `rsf` / `cascade`)。後述 |
 | `CPERSONA_RECALL_PREVIEW_CHARS` | `500` | プレビュー階層: recall 系ツールが返す本文の最大文字数。`full_content=true` は 1 応答あたり 200,000 文字の予算内で全文を返します (bug-211)。超えた分の行はプレビュー階層に戻り (関連度の高い行から全文で残します、bug-214)、応答に `full_content_budget_chars` が付きます。残りは `get_contents` が自身の 40,000 文字予算で取得します。`0` はプレビュー階層**と両方の予算を**無効にします。無効な階層へ降格すると本文が知らないうちに落ちるため、切り詰めをやめる選択は、どこでも切り詰めないという選択になります。`CPERSONA_RECONSTRUCT_DEFAULT_BUDGET` と `CPERSONA_RECONSTRUCT_MAX_BUDGET` は、未設定ならこの大きさの抜粋 1 つ分まで引き上がります |
@@ -78,7 +84,7 @@
 | `CPERSONA_EPISODE_DECAY_RATE` | `0.01` | 境界より前の記憶に対する 1 時間あたりの減衰率 |
 | `CPERSONA_EPISODE_DECAY_FLOOR` | `0.5` | ペナルティの下限 (古い記憶でも最大で半分まで) |
 | `CPERSONA_PRIOR_FAR_WEIGHT` | `1.0` | far リストの票の重み (`0`〜`1`)。両方の融合に効きます ([一本化した事前分布](PRIOR_FUNCTION_DESIGN.md#2-the-prior))。`CPERSONA_VECTOR_REACH` が窓より大きく設定されている時だけ意味を持ちます。`1` は割り引かない far の票、`0` は両方の融合から far リストを外し、窓と reach の間の領域を走査しません。窓の外の席の開始位置は動かず、reach が終わる位置から始まるままです。席を有効にしている時に reach を切るには `CPERSONA_VECTOR_REACH` を `0` にしてください |
-| `CPERSONA_PRIOR_AGE_RATE` | `0` | 経過時間の重み `max(floor, 1 / (1 + age_hours × rate))` の率。品質ゲートが通した行の順序だけを入れ替え、行を通しも除きもしません。`0` で無効 |
+| `CPERSONA_PRIOR_AGE_RATE` | `0` | 経過時間の重み `max(floor, 1 / (1 + age_hours × rate))` の率。品質ゲートが通した行の順序だけを入れ替え、行を通しも除きもしません。`0` で無効になり、`deep` の recall では適用されません |
 | `CPERSONA_PRIOR_AGE_FLOOR` | `0.3` | 経過時間の重みの下限 |
 | `CPERSONA_PRIOR_AGE_ANCHOR` | `newest` | 経過時間をどこから測るか。想起のスコープで最も新しい記憶 (`newest`。放置したストアも最後に使った時と同じ順位になる) か、現在時刻 (`now`) |
 
@@ -101,12 +107,12 @@
 | `CPERSONA_RECONSTRUCT_QUOTE_CHARS` | `800` | item の先頭引用: そのレコードのうち一致した部分を、ランキング順にこの文字数まで詰め、本文中の順序で示します。recall の抜粋と同じ詰め方です。これ以下の長さのレコードは全体が引用されます。`0` にすると、2.6 より前と同様に、支配する 1 節をプレビュー階層で切って引用します |
 | `CPERSONA_RECONSTRUCT_FULL_QUOTES` | `5` | 先頭から何件の item に、上の先頭引用の大きさをそのまま使うか。2.6.4 から |
 | `CPERSONA_RECONSTRUCT_TAIL_QUOTE_CHARS` | `400` | それより後の item の先頭引用の大きさ。未設定なら、より小さい `CPERSONA_RECONSTRUCT_QUOTE_CHARS` に合わせて下がります。明示的に設定した値は 0 より大きく `CPERSONA_RECONSTRUCT_QUOTE_CHARS` 以下でないと起動時に止まります。同じ値にすると、2.6.4 より前と同じくどの item も同じ大きさで引用します。2.6.4 から |
-| `CPERSONA_RECONSTRUCT_SEQUENCE` | `items` | 予算が切る引用の列。`items` は各 item の先頭引用を item の順に並べ、そのあと各 item の抜粋を順に回す列です。`evidence` は item の先頭レコードの引用候補をすべて、レコードをまたいだ 1 つの順序に並べて切ります。item の先頭引用はそのレコードのうち切り取りに入った部分 (本文の順に表示) になり、1 つも入らなかった item は返しません ([証拠の配分](EVIDENCE_ALLOCATION_DESIGN.md))。`whole` は同じ順序に長さで引いた床を付けたものです。引用の長さ (`CPERSONA_RECONSTRUCT_QUOTE_CHARS`) 以下の先頭レコードを丸ごと item の順に先に並べ、それより長いレコードの引用候補を `evidence` の順序で続けます。予算を上げて引用が消えることはありません。`CPERSONA_RECONSTRUCT_QUOTE_CHARS` が 0 より大きい時だけ読みます。実験的な設定です。2.6.5a1 から (`whole` は 2.6.5a3 から) |
-| `CPERSONA_RECONSTRUCT_DEFAULT_BUDGET` | `4000` | 呼び出し側が `budget` を省略した時のペイロード予算 (引用本文の文字数)。ウィンドウの item の先頭引用の大きさを合計した方が大きければそちらになります。未設定ならプレビュー層の抜粋 1 つ分まで引き上がり、より小さい `CPERSONA_RECONSTRUCT_MAX_BUDGET` に合わせて下がります。件数と予算の掃引で選ぶまでの暫定値です |
+| `CPERSONA_RECONSTRUCT_SEQUENCE` | `items` | `mode: "full"` の時に予算が切る引用の列。`lite` と `pro` は、この設定に関係なく `whole` を切ります。`items` は各 item の先頭引用を item の順に並べ、そのあと各 item の抜粋を順に回す列です。`evidence` は item の先頭レコードの引用候補をすべて、レコードをまたいだ 1 つの順序に並べて切ります。item の先頭引用はそのレコードのうち切り取りに入った部分 (本文の順に表示) になり、1 つも入らなかった item は返しません ([証拠の配分](EVIDENCE_ALLOCATION_DESIGN.md))。`whole` は同じ順序に長さで引いた床を付けたものです。引用の長さ (`CPERSONA_RECONSTRUCT_QUOTE_CHARS`) 以下の先頭レコードを丸ごと item の順に先に並べ、それより長いレコードの引用候補を `evidence` の順序で続けます。予算を上げて引用が消えることはありません。`CPERSONA_RECONSTRUCT_QUOTE_CHARS` が 0 より大きい時だけ読みます。実験的な設定です。2.6.5a1 から (`whole` は 2.6.5a3 から) |
+| `CPERSONA_RECONSTRUCT_DEFAULT_BUDGET` | `4000` | `mode: "full"` で呼び出し側が `budget` を省略した時のペイロード予算 (引用本文の文字数)。`lite` は 2,800 文字を読み、`pro` は上限に収まるだけ読みます。ウィンドウの item の先頭引用の大きさを合計した方が大きければそちらになります。未設定ならプレビュー層の抜粋 1 つ分まで引き上がり、より小さい `CPERSONA_RECONSTRUCT_MAX_BUDGET` に合わせて下がります。件数と予算の掃引で選ぶまでの暫定値です |
 | `CPERSONA_RECONSTRUCT_FORCED_BUDGET` | *(未設定)* | 全呼び出しで要求値と既定値を上書きします |
 | `CPERSONA_RECONSTRUCT_MAX_BUDGET` | `20000` | 予算の絶対上限。超える要求は切り詰めて報告します。未設定なら、`CPERSONA_RECALL_PREVIEW_CHARS` の方が大きい時にプレビュー層の抜粋 1 つ分まで引き上がります。設定した既定値・強制値がこれを超える場合、または設定した値がプレビュー層の抜粋 1 つ分に満たない場合は起動時に停止します |
 | `CPERSONA_RECONSTRUCT_TOP_K` | `20` | 呼び出しが `top_k` を省略したとき、`reconstruct` の下の recall が束ねに渡す候補数。設計上 `count` とは独立で、`CPERSONA_RECALL_LIBRARY_MAX_LIMIT` が上限です |
-| `CPERSONA_RECONSTRUCT_MAX_HOPS` | `2` | 呼び出しが `max_hops` を省略したとき、関係をたどる段数。5 を超えると 5 に下げ、応答がそれを伝えます |
+| `CPERSONA_RECONSTRUCT_MAX_HOPS` | `2` | `mode: "full"` で呼び出しが `max_hops` を省略したとき、関係をたどる段数。関係をたどるのは `mode: "full"` だけです。5 を超えると 5 に下げ、応答がそれを伝えます |
 | `CPERSONA_RECONSTRUCT_MAX_EVIDENCE` | `40` | 呼び出しが `max_evidence` を省略したとき、item ごとに残す行数。100 を超えると 100 に下げ、応答がそれを伝えます |
 
 優先順位は `forced ?? requested ?? default` で、最大値で制限します。
@@ -133,7 +139,7 @@
 | `CPERSONA_CALIBRATE_Z_FACTOR` | `1.0` | 呼び出しが指定しないときに `zscore` が使う `z`。±10 に収めます |
 | `CPERSONA_CALIBRATE_FLOOR` | `0.05` | 較正が設定してよい最小の値。ベクトル下限にもゲートにも同じく効きます |
 | `CPERSONA_CALIBRATE_TEMPORAL_WINDOW_MIN` | `30` | 2 つの記憶を関連ありとみなす間隔 (分)。`separation` とゲートの両方が使います。そうした組が 10 未満なら、ベクトルの較正は抽出した各記憶の最近傍で代えます |
-| `CPERSONA_CALIBRATE_ON_MODEL_CHANGE` | `true` | 保存された較正が使えないとき (較正が無い、コーパスの埋め込み次元が変わった、採点のバージョンが変わった) に起動時に較正し直す。これと `CPERSONA_AUTO_CALIBRATE` の両方が off なら、古い較正は適用されず、`calibrate_threshold` を実行するまで `deep_check` がそれを報告します |
+| `CPERSONA_CALIBRATE_ON_MODEL_CHANGE` | `true` | 保存された較正が使えないとき (較正が無い、コーパスの埋め込み次元が変わった、採点のバージョンが変わった) に起動時に較正し直す。`CPERSONA_RECALL_MODE` の変更と、confidence が並び順を決めるかどうか (confidence を有効にした `CPERSONA_CONFIDENCE_ORDERING=legacy`) の変更も、採点の変更に数えます。想起のゲートが比べるスコアが変わるからです。これと `CPERSONA_AUTO_CALIBRATE` の両方が off なら、古い較正は適用されず、`calibrate_threshold` を実行するまで `deep_check` がそれを報告します |
 | `CPERSONA_RECALL_PRECISION` | `balanced` | 較正した曲線のどこにゲートを置くか: `strict` (無関係な行が減り、取りこぼしが増える)、`balanced`、`lenient` (取りこぼしが減り、無関係な行が増える)。特異度の重みはそれぞれ 2.0・1.0・0.5 です。`set_recall_precision` がエージェントごとに上書きします |
 | `CPERSONA_FUSED_GATE_BETA` | `CPERSONA_RECALL_PRECISION` に従う | 名前付きの水準の代わりに使う、特異度の重みの生の値 |
 | `CPERSONA_FUSED_GATE_SAMPLE_QUERIES` | `40` | ゲートの較正 1 回の試行で疑似クエリとして使う保存済みの記憶の数。それぞれが recall を 1 回実行します |
@@ -204,11 +210,32 @@
 | `CPERSONA_OPERATING_CONTEXT` | *(未設定)* | `off` (大文字小文字を問わない) で、ファイルの有無にかかわらず機能を止めます。それ以外の値では有効のままです |
 | `CPERSONA_OPERATING_CONTEXT_PATH` | `~/.cpersona/` の `operating-context.toml` | 読むファイル。`~` は展開されます |
 
+## 手元のサービス { #the-local-service }
+
+2.7 から、stdio で `cpersona` を起動したクライアントは、同じマシンで記録先ごとに 1 つ動く
+サーバーへ中継されます。サーバーは最初に使われた時に起動し、使われなくなると止まります。
+クライアントがどのサービスを使うか、設定が違うクライアントをなぜ拒否するかは、
+[手元のサービス](LOCAL_SERVICE_DESIGN.md) を参照してください。パスで名指さない記録先
+(`:memory:` や `file:` の名前) は、中継せずにプロセス内で処理します。
+
+| 変数 | 既定値 | 説明 |
+|----------|---------|-------------|
+| `CPERSONA_LOCAL_SERVICE` | *(未設定)* | `off` にすると、2.7 より前と同じく、stdio で起動したプロセスが自分でクライアントに応えます。プレリリースの間にサービスの問題を報告するためのもので、2.7.0b1 で消します |
+| `CPERSONA_SERVICE_IDLE_MINUTES` | `30` | 要求も接続しているクライアントも無い状態が何分続いたらサービスを止めるか。`0` にすると `cpersona service stop` まで動き続けます |
+| `CPERSONA_SERVICE_DIR` | `~/.cpersona/` の中の `services` | サービスを、トークンとログと一緒に記録する場所 (所有者だけが読める) |
+
 ## リモート (HTTP) トランスポート { #remote-http-transport }
 
 既定は stdio で、MCP クライアントがプロセスを所有し、ネットワークは介在しません。
 `CPERSONA_TRANSPORT=streamable-http` を設定すると HTTP で配信します。1 つの
 サーバーを複数クライアントで共有し、ネットワーク越しに到達できます。
+
+**サーバーは暗号化されない HTTP で通信します**。サーバー自身は TLS を持たないので、
+リクエストごとの bearer トークンも、リクエストと応答に含まれる記憶も、そのまま
+ネットワークを流れます。ほかの機械のクライアントをつなぐ前に、TLS を終端する
+リバースプロキシをポートの前に置き、クライアントにはプロキシの `https://` の
+アドレスを指定してください。同梱の `compose.yaml` がポートを 127.0.0.1 にだけ
+公開するのは、このためです。
 
 | 変数 | 既定値 | 説明 |
 |----------|---------|-------------|
@@ -224,12 +251,12 @@
 | `CPERSONA_OAUTH_JWKS_URI` | *(未設定)* | このサーバーが metadata を読めない provider のための、issuer の署名鍵の所在。通常は issuer 自身の metadata から解決される。authorization server がちょうど 1 つのときだけ有効 |
 | `CPERSONA_ALIAS_LEDGER_FILE` | DB と同じ場所の `alias_ledger.json` | subject 別の alias 台帳の置き場所。`"per_subject": true` の行の背後にある、サーバーが書く `(issuer, subject) → alias` の対応表 ([OAuth 設計 §12](OAUTH_DESIGN.md))。運用者が所有する ACL ファイルと違い、これはサーバーが書くため既定でデータベースの隣に置かれます |
 | `CPERSONA_HTTP_MAX_BODY_BYTES` | `4194304` | リクエストボディ 1 本あたりの予算 (バイト)。`Content-Length` を読むのではなく、到着したバイトを数えます |
-| `CPERSONA_HTTP_BODY_LIMIT_MODE` | `warn` | 予算を超えたときの扱い: `warn` は記録した上でそのまま応答し、`reject` は 413 を返して読み取りを止め、`off` は計測自体を無効にします |
+| `CPERSONA_HTTP_BODY_LIMIT_MODE` | `reject` | 予算を超えたときの扱い: `reject` は 413 を返して読み取りを止めます。`warn` は記録だけして拒否を MCP トランスポートに任せます (トランスポートにも同じ予算が掛かります)。`off` は計測とトランスポートの上限をどちらも無効にします |
 | `CPERSONA_EXTERNAL_CONTEXT_MODE` | `warn` | `recall_with_context` のエントリで、宣言されたフィールドが文字列でなかったときの扱い: `warn` はそのフィールドを「無かったもの」として読み、該当エントリを `context_field_issues` に載せます。`reject` は呼び出し自体を拒否し、`off` は安全な読みは保ったまま報告だけを外します |
 | `CPERSONA_FUTURE_TIMESTAMP_SKEW_SECONDS` | `300` | 呼び出し側が指定した `timestamp` が、このサーバーの時計よりどれだけ先を指してよいか。これを超えたものを、書き込みの処理が「誤り」と判定します |
 | `CPERSONA_FUTURE_TIMESTAMP_MODE` | `warn` | 許容量を超えた stamp の扱い: `warn` は行をそのまま格納したうえで、ログと書き込み自身の応答に報告します。`reject` は書き込みを拒否し、`off` は報告せずに格納します |
 
-**ボディ予算は「測る」ものであって、まだ「拒否する」ものではありません**。
+**ボディ予算は、予算を超えたボディを拒否します**。
 このサーバーの他の上限 (`CPERSONA_MAX_CONTENT_LENGTH` など) は、すべてツール
 ハンドラが適用します。ハンドラはボディを全部受信して parse し終えた後に動くので、
 それらが縛るのは「何が保存されるか」だけです。「到着させるのにいくらかかるか」は
@@ -242,15 +269,25 @@
 会話を載せた `recall_with_context` のおよそ 10 倍なので、通常のトラフィックが
 近づくことはありません。
 
-既定のモードが `warn` なのは意図的です。リクエストはそのまま完全に処理され、
-超過だけがログに出ます (1 回目・10 回目・100 回目・1,000 回目と、桁が上がるごとに
-出るので、埋もれることも消えることもありません)。
+既定のモードは `reject` です。予算を超えたボディには 413 を返し、残りは
+読みません。2.7 より前の既定は `warn` で、ボディをそのまま全部渡していました。
+そのため、呼び出し側の権限にかかわらず、1 本のリクエストボディをサーバーが
+どれだけ抱えるかに上限がありませんでした。
 
-あなたのペイロードが実際にどんな分布なのかを、このプロジェクト側は知りません。
-誰も測っていないうちに拒否する上限は、当て推量で決めた上限です。まず既定のまま
-動かしてログを読み、その数値が自分のトラフィックに合うと確認できてから
-`CPERSONA_HTTP_BODY_LIMIT_MODE=reject` を設定してください。どちらの経路も
-テスト済みです。強制の有効化は設定の変更であって、コード経路の追加ではありません。
+MCP トランスポートはリクエストボディを parse する前にバッファに溜めます。
+このトランスポートにも `off` 以外のすべてのモードで同じ予算が掛かります。
+`Content-Length` で予算を超える長さを宣言したボディは、1 バイトも読まれないうちに
+トランスポートが拒否します。`warn` では、長さを宣言せずに予算を超えて届いたボディは、
+ログに記録されたうえでトランスポートに拒否されます。ボディを読んでいる途中で
+見つかった超過は、1 回目・10 回目・100 回目・1,000 回目と、桁が上がるごとにログに
+出るので、埋もれることも消えることもありません。
+
+`off` は計測とトランスポートの上限をまとめて無効にするので、リクエストボディを
+縛るものが何も無くなります。4 MiB を超えるトラフィックが必要なら、代わりに
+`CPERSONA_HTTP_MAX_BODY_BYTES` を引き上げてください。
+
+stdio の起動が中継する先の手元のサービスでも、メッセージ 1 つ 1 つに同じ予算が
+掛かります。予算を超えるメッセージは処理されず、エラーが返ります。
 
 **コンテキストのエントリは、自分の形を宣言するようになりました**。
 `recall_with_context` の `external_context` の各エントリは、文字列のフィールドを
@@ -289,7 +326,8 @@ schema が名前を挙げていたのは最初の 2 つだけでした。
 分ける線です。ちょうど `now + 許容量` は受理され、それを超えたものだけが
 報告されます。
 
-既定が `warn` なのは、ボディ予算と同じ理由です。行はこれまでどおり格納され、
+既定が `warn` なのは、何かを拒否する前に、実際のトラフィックで許容量を確かめられる
+ようにするためです。行はこれまでどおり格納され、
 書き込みの応答が `timestamp_ahead_of_clock` を伴い、ログが変更すべき設定名を
 示します。書き込み自体を拒否させたい場合は `CPERSONA_FUTURE_TIMESTAMP_MODE=reject`
 を設定してください。どちらの経路もテスト済みです。強制の有効化は設定の変更であって、
@@ -363,6 +401,16 @@ v2.5.3 以降、サーバーはこれを強制します。`CPERSONA_TRANSPORT=st
 (ローカル開発限定)。それ以前のバージョンは認証なしのループバック bind を許し、
 「ループバックのみに bind した」とログに出していました。これは安全宣言のように
 読めますが、安全宣言ではありませんでした。
+
+**認証なしでは、ローカルな名前にのみ応答します**。そのモードでは、サーバーは
+`Host` ヘッダーが `localhost` でもループバックアドレスでもないリクエストを 421
+で拒否し、`Origin` がそのいずれでも CORS ポリシーが許可する claude.ai のオリジン
+でもないブラウザーのリクエストを 403 で拒否します。したがって、Web ページが
+自身のホスト名を `127.0.0.1` に向けてこのサーバーに到達することはできません
+(DNS リバインディング)。コンテナのサービス名など、それ以外の名前でこのサーバーを
+指定するクライアントには、`CPERSONA_AUTH_TOKEN` または ACL ファイルが必要です。
+
+**`CPERSONA_AUTH_TOKEN` か ACL ファイルを設定すると、`Host` ヘッダーは検査されなくなります**。そのため、プロキシやトンネルの後ろの配備でも、公開のホスト名のまま使えます。一方で、認証ありでも Web ページからのリクエストでは、トークンが正しくても、`Origin` が CORS ポリシーの許可する claude.ai のオリジン、ループバックアドレス、またはリクエストの送り先のホストのどれでもないものは 403 で拒否されます。これは、MCP のトランスポートの仕様がすべての接続で `Origin` の検査を求めているためです。なお、ブラウザーでないクライアントは `Origin` を送らないため影響を受けません。
 
 `CPERSONA_ACL_FILE` の設定は、同じ要件を別の方法で満たします。全リクエストが
 名前つきクライアントに解決されなければならないため、単一トークンの検査は適用

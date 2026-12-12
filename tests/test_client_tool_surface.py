@@ -43,7 +43,8 @@ def test_the_limit_check_sees_a_long_description():
 
 
 def test_the_session_tools_are_loaded_with_the_session_on_the_wire():
-    assert _always_loaded(server.registry._tools) == {"reconstruct", "store", "archive_episode"}
+    gateways = {"read_ops", "write_ops", "destructive_ops"}
+    assert _always_loaded(server.registry._tools) == {"reconstruct", "store", "archive_episode"} | gateways
     assert set(server.ALWAYS_LOADED_TOOLS) == {"reconstruct", "store", "archive_episode"}
 
 
@@ -53,6 +54,12 @@ def test_the_instructions_open_with_cpersonas_guidance():
     assert len(server.SERVER_INSTRUCTIONS) <= OWN_INSTRUCTIONS_LIMIT
     for name in server.ALWAYS_LOADED_TOOLS:
         assert name in server.SERVER_INSTRUCTIONS, f"the instructions do not say when to use {name}"
+        # A bare substring check passes on "stored as records" or "the store itself" even when the
+        # sentence telling the agent when to call store is gone; the tool name has to stand as a
+        # whole word and be followed by the occasion it is for.
+        assert re.search(rf"\b{re.escape(name)}\b when\b", server.SERVER_INSTRUCTIONS), (
+            f"the instructions do not say when to use {name}"
+        )
 
 
 def test_every_tool_the_instructions_name_exists():

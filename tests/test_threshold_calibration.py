@@ -7,21 +7,15 @@ Covers two upstream cloto-mcp-servers/servers/cpersona patches:
 """
 
 import os
-import tempfile
 
 import pytest
 import pytest_asyncio
 
-# Override DB path BEFORE importing server modules
-_tmpdir = tempfile.mkdtemp()
-os.environ["CPERSONA_DB_PATH"] = os.path.join(_tmpdir, "test_threshold_calibration.db")
-os.environ["CPERSONA_EMBEDDING_MODE"] = "none"
-
-from cpersona import admin_handlers # noqa: E402
-from cpersona import config # noqa: E402
-from cpersona import vector # noqa: E402
-from cpersona.database import get_db  # noqa: E402
-from cpersona._vendored_mcp_common.embedding_client import EmbeddingClient  # noqa: E402
+from cpersona import admin_handlers
+from cpersona import config
+from cpersona import vector
+from cpersona.database import get_db
+from cpersona._vendored_mcp_common.embedding_client import EmbeddingClient
 
 
 def _remove_sidecar():
@@ -212,7 +206,7 @@ async def test_startup_guard_restores_when_dim_unchanged():
         global_threshold=0.61,
         agent_thresholds={"agent-keep": 0.58},
         global_fused_gate=0.45,
-        fused_gate_signal="confidence",
+        fused_gate_signal="rrf",  # bug-1015: the live signal
     )
 
     status = await admin_handlers.ensure_calibrated_on_startup(

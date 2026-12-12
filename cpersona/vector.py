@@ -4,6 +4,7 @@ Holds the module-level `_embedding_client` singleton, set by `server.main()` at 
 """
 
 import bisect
+import contextlib
 import heapq
 import json
 import logging
@@ -80,9 +81,9 @@ def pack_for_storage(embedding: object) -> bytes | None:
     embeddings[0]``, which is a truthiness test: it accepts a vector of NaNs, a
     vector of strings, and a vector one element wide from a backend that changed
     model. A NaN that gets through is not recoverable by reading the row back —
-    it scores against every query, and because the similarity floor is a ``<``
-    comparison a NaN does not fall below it, so the bad row stays and pushes good
-    rows out. This is the last point where that can still be stopped, which is why
+    it scores NaN against every query, so the scans drop it at the floor (bug-836)
+    and it can never be found, and it poisons threshold calibration. This is the
+    last point where that can still be stopped, which is why
     the check lives here rather than at each call site.
 
     The embedding client validates the backend's response at the wire; this
@@ -338,13 +339,21 @@ _global_calibration_authority: set[str] = set()
 _calibration_pending: dict[str, set[str]] = {axis: set() for axis in _CALIBRATION_AGENT_AXES}
 _global_calibration_pending: set[str] = set()
 
-# How many times each agent's calibration has been purged in this process. A calibration
-# awaits for seconds to minutes between reading an agent's corpus and writing what it
-# measured, and a delete_agent_data that lands in between removes the agent's entries
-# once, at that instant. The calibration notes the count before its first await and
-# discards its result when the count moved, or it writes a threshold and gate measured
-# on a corpus that no longer exists back into memory and onto disk.
+# How many times an agent's calibration has been purged while a calibration of that
+# agent was running in this process. A calibration awaits for seconds to minutes between
+# reading an agent's corpus and writing what it measured, and a delete_agent_data that
+# lands in between removes the agent's entries once, at that instant. The calibration
+# notes the count before its first await and discards its result when the count moved,
+# or it writes a threshold and gate measured on a corpus that no longer exists back into
+# memory and onto disk.
+#
+# bug-1027: only a running calibration reads its agent's count, so a count is kept for
+# the agents in ``_calibrations_measuring`` and dropped with the last of them. Kept for
+# every agent_id ever purged, the table grew by one entry for each id a caller named in
+# delete_agent_data, whether or not that agent had ever stored anything.
 _calibration_purges: dict[str, int] = {}
+# agent_id -> how many calibrations of it are running now (see measuring_agent_calibration).
+_calibrations_measuring: dict[str, int] = {}
 
 
 def _claim_agent_calibration(agent_id: str, *axes: str) -> None:
@@ -383,9 +392,49 @@ def _record_global_calibration_change(*axes: str) -> None:
     _global_calibration_pending.update(axes)
 
 
+@contextlib.contextmanager
+def measuring_agent_calibration(agent_id: str):
+    """Hold *agent_id* as being calibrated for the block, so a purge of it is counted.
+
+    The global calibration (an empty *agent_id*) is not purged by any agent's delete
+    and is not held.
+    """
+    if not agent_id:
+        yield
+        return
+    _calibrations_measuring[agent_id] = _calibrations_measuring.get(agent_id, 0) + 1
+    try:
+        yield
+    finally:
+        running = _calibrations_measuring[agent_id] - 1
+        if running:
+            _calibrations_measuring[agent_id] = running
+        else:
+            del _calibrations_measuring[agent_id]
+            _calibration_purges.pop(agent_id, None)
+
+
 def _note_agent_calibration_purge(agent_id: str) -> None:
     """Record that *agent_id*'s calibration was purged (see ``_calibration_purges``)."""
-    _calibration_purges[agent_id] = _calibration_purges.get(agent_id, 0) + 1
+    if agent_id in _calibrations_measuring:
+        _calibration_purges[agent_id] = _calibration_purges.get(agent_id, 0) + 1
+
+
+def _release_agent_calibration_claim(agent_id: str, owned_before: dict[str, bool]) -> None:
+    """Take back a removal claim that had nothing to remove (bug-1027).
+
+    A purge claims the agent's entries so that the removal reaches the sidecar. When
+    this process held none and the sidecar, read under its lock, holds none either,
+    there is no removal to carry: the claim would only stay, one entry per axis for
+    every agent_id ever named, and at this process's next write it would delete a
+    calibration another process had measured for a later agent of the same id.
+    *owned_before* says which axes this process already owned before the purge;
+    those stay owned.
+    """
+    for axis in _CALIBRATION_AGENT_AXES:
+        _calibration_pending[axis].discard(agent_id)
+        if not owned_before.get(axis):
+            _calibration_authority[axis].discard(agent_id)
 
 
 def _agent_calibration_purges(agent_id: str) -> int:
@@ -406,6 +455,25 @@ def _reset_calibration_authority() -> None:
         owned.clear()
     _global_calibration_authority.clear()
     _clear_calibration_pending()
+
+
+def reset_calibration_for_tests() -> None:
+    """Put every calibration value this module holds back to a fresh process's.
+
+    Test-only; there is no runtime caller. The thresholds, gates and betas, and
+    the authority, pending and purge bookkeeping behind the sidecar, all start
+    empty. Containers are emptied in place rather than replaced, so a reference
+    another module holds to one sees the reset as well.
+    """
+    global _global_fused_gate, _fused_gate_signal
+    _agent_thresholds.clear()
+    _agent_fused_gates.clear()
+    _agent_betas.clear()
+    _global_fused_gate = None
+    _fused_gate_signal = None
+    _reset_calibration_authority()
+    _calibration_purges.clear()
+    _calibrations_measuring.clear()
 
 
 def _get_vector_threshold(agent_id: str) -> float:
@@ -955,22 +1023,36 @@ def _changed_within(changed, lo: int, hi: int) -> list[int]:
 # probe fits on the smallest build a supported Python links against.
 _LOST_EMBEDDING_PROBE_CHUNK = 500
 
-# `+agent_id`: the unary plus stops the planner from constraining the isolation
-# index with this term, so the id term stays the access path. Measured without
-# it at 100,000 rows: the planner walked every row of the agent per statement,
-# 43 ms for the range form instead of 25 and 3.0 s for the chunked form.
+# `+agent_id`: the unary plus stops the planner from constraining an index that
+# leads with agent_id by this term, so the id term stays the access path.
+# Without it, and with no table statistics, the planner walks every row of the
+# agent per statement for the range form and for a chunk of four or more ids.
+# No statistics is how the server runs: nothing in this package runs ANALYZE.
+# In that state `EXPLAIN QUERY PLAN` on the current schema, at every table size
+# and corpus shape tried from 40 to 100,000 rows, plans both of those without
+# the plus as `idx_memories_span (agent_id=?)`; with it the range form uses the
+# partial index and the chunked form one rowid lookup per id. At three ids or
+# fewer the chunked form keeps its rowid lookups either way. Timed at 100,000
+# rows when these statements were written, before the partial index existed:
+# 43 ms for the range form instead of 25 and 3.0 s for the chunked form,
+# because every chunk repeated the walk.
 #
 # bug-417: a test pins that plan for the RANGE form only, and this comment used
-# to read as though it covered both. It does not, and not for want of trying:
-# removing the plus from the range form flips its plan from the partial index to
-# the isolation index and the plan test fails, while the chunked form plans the
-# same way with and without it -- measured on a 400-row corpus, and again on
-# 20,000 rows with a skewed agent distribution and ANALYZE run, where both
-# spellings planned as `SEARCH memories USING INDEX idx_memories_lost_embedding
-# (id=?)`. So the chunked form's plus is unpinned: a reader who removes it, or a
-# planner whose costing shifts once different statistics exist, reintroduces the
-# 3.0 s walk with no test able to report it. Said here rather than left as a
-# claim of coverage that does not exist.
+# to read as though it covered both. It does not. On the plan test's corpus
+# (40 rows, one agent, no statistics), removing the plus from the range form
+# flips its plan from the partial index to `idx_memories_span (agent_id=?)` and
+# the plan test fails. The plan test asks about the chunked form with three
+# ids, which plans as `SEARCH memories USING INTEGER PRIMARY KEY (rowid=?)` with
+# and without the plus, so removing the plus there leaves every test green.
+# After ANALYZE the plans depend on the corpus. With the plus, neither form used
+# an index that leads with agent_id in any corpus tried. Without it, depending
+# on the statistics and on how the rows are spread across agents, the chunked
+# form can walk such an index (`idx_memories_msg_id` or `idx_memories_span`):
+# in the corpora tried it did for some chunk sizes at 40 to 20,000 rows over
+# two to fifty agents, and never with a single agent, which is what the test
+# corpus has. So the chunked form's plus is unpinned: a reader who removes it
+# reintroduces the per-chunk walk with no test able to report it. Said here
+# rather than left as a claim of coverage that does not exist.
 def _lost_embedding_range_sql(table: str = "memories", *, skipping: bool = False) -> str:
     # `skipping`: the run has holes, and every hole is a row the change log named
     # (bug-514), bound as one JSON parameter after the agent. Without one the
@@ -1020,7 +1102,8 @@ async def _index_rows_lost_embedding(
     have caught, which is the direction that fails silently.
 
     The unary plus on `agent_id` in both statements is load-bearing — see the
-    note on `_LOST_EMBEDDING_RANGE_SQL`; a test pins the plan.
+    note on `_LOST_EMBEDDING_RANGE_SQL`. A test pins the range form's plan; the
+    chunked form's plus is not pinned.
 
     `changed` are the ids the change log named, which the selection left out
     (bug-514). A run whose only holes are such ids is still asked as a range,
@@ -1654,12 +1737,13 @@ async def _chunked_cosine_scan(
     - A window that fits in ONE chunk is one matmul over exactly the rows the
       single-statement scan multiplied, so it is identical by construction, on
       any platform. That is the shipped shape for any corpus under 512 rows.
-    - Above that, every scored matrix is `chunk` rows or `chunk + window %
-      chunk`, because a short tail is carried into the chunk before it instead
-      of being scored alone. Without that, `window % chunk` rows below the
-      switch point moved by one ULP: measured at 2,050 rows in chunks of 512,
-      one of the last two moved, and at 2,100 rows, 27 of the last 52 did. With
-      it, both windows are bit-identical to the single matmul.
+    - Above that, every scored matrix of a single-width window is `chunk` rows
+      or `chunk + window % chunk`, because a short tail is carried into the
+      chunk before it instead of being scored alone. Without that, `window %
+      chunk` rows below the switch point moved by one ULP: measured at 2,050
+      rows in chunks of 512, one of the last two moved, and at 2,100 rows, 27
+      of the last 52 did. With it, both windows are bit-identical to the
+      single matmul.
     - A chunk size below the switch point moves scores throughout, and a
       one-ULP move changes the ANSWER wherever the cut falls among rows that
       close. On a deliberately tie-dense corpus (2,400 rows, 218 sharing one
@@ -1672,6 +1756,14 @@ async def _chunked_cosine_scan(
 
     `tests/test_chunked_exact_scan.py` measures each of these on the machine it
     runs on rather than trusting this note.
+
+    The exception is a window that mixes embedding widths, the transient state
+    a model swap leaves, in which the index path is not taken and only this
+    scan serves. A chunk is counted in rows READ, and the foreign-width rows
+    are dropped after that, so a scored matrix can be smaller than `chunk` and
+    is then not guaranteed bit-identical to the single matmul. Measured with
+    chunks of 64 over 150 rows, 61 of them a foreign width: the matrices scored
+    were 64 and 25 rows.
     """
     survivors: list[tuple[int, int, float]] = []
     # (score, -ordinal, id): a min-heap of the best `limit` so far, so the row
@@ -1726,7 +1818,8 @@ async def _chunked_cosine_scan(
                 for row_id, sim_val in zip(ids, _cosine_batch(query_vec, query_dim, blobs)):
                     position = ordinal
                     ordinal += 1
-                    if sim_val < effective_min_sim:
+                    # bug-836: written so a NaN score fails, as in the index supplier.
+                    if not (sim_val >= effective_min_sim):
                         continue
                     score = float(sim_val)
                     if limit is None:

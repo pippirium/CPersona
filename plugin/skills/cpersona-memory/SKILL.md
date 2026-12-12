@@ -11,7 +11,9 @@ description: >-
   store / recall / archive workflow, diagnosing and repairing a degraded
   embedding backend, and persisting the memory policy into the user's
   always-loaded instructions file (CLAUDE.md, AGENTS.md, …) so the triggers
-  survive without this skill loaded.
+  survive without this skill loaded. Bringing memories over from another
+  memory system (ChatGPT, Gemini or Claude memory, MEMORY.md, Obsidian, …) is
+  the cpersona-onboarding skill's job.
 ---
 
 # CPersona — persistent memory for Claude
@@ -48,6 +50,10 @@ Activate this skill when any of the following is true:
   bug finding, or a session boundary (start/end).
 - A `recall` response carries an `advisory` field, a `store` response comes back
   `embedded: false`, or the user reports that memory search has got worse.
+
+If the user is coming from another memory system and wants those memories in
+CPersona, set up here first, then use the `cpersona-onboarding` skill for the
+move.
 
 If CPersona tools are **not** connected and the user wants memory, go to
 **Setup**. If they are connected, go to **Usage** — or to **When recall is
@@ -86,21 +92,22 @@ From source (development): `git clone https://github.com/Cloto-dev/cpersona.git`
 CPersona is embedding-server-agnostic — it talks to any HTTP endpoint that
 implements `POST /embed` → `{ "embeddings": [[float,…],…], "dimensions": int }`.
 The reference server is [CEmbedding](https://github.com/Cloto-dev/CEmbedding)
-(MIT), which runs `jina-v5-nano` on-device (CPU) — the exact model CPersona was
-tuned and benchmarked against:
+(MIT), which runs `bge-m3` on-device (CPU), MIT-licensed and multilingual — the
+model CPersona recommends (the earlier recommendation, `jina-v5-nano`, is licensed
+for non-commercial use only):
 
 ```bash
 # one-time model fetch into ./data/models (run both commands from the same directory)
-uvx --from "cembedding[onnx]" cembedding-download-model --model jina-v5-nano
-EMBEDDING_PROVIDER=onnx_jina_v5_nano uvx --from "cembedding[onnx]" cembedding   # serves http://127.0.0.1:8401/embed
+uvx --from "cembedding[onnx]" cembedding-download-model --model bge-m3
+EMBEDDING_PROVIDER=onnx_bge_m3 uvx --from "cembedding[onnx]" cembedding   # serves http://127.0.0.1:8401/embed
 ```
 
 Or install it onto your PATH with `pip install "cembedding[onnx]"`, then run
-`cembedding-download-model --model jina-v5-nano` and
-`EMBEDDING_PROVIDER=onnx_jina_v5_nano cembedding`. From source: `git clone
+`cembedding-download-model --model bge-m3` and
+`EMBEDDING_PROVIDER=onnx_bge_m3 cembedding`. From source: `git clone
 https://github.com/Cloto-dev/CEmbedding.git`, `cd CEmbedding`,
-`pip install ".[onnx]"`, then `cembedding-download-model --model jina-v5-nano`
-and `EMBEDDING_PROVIDER=onnx_jina_v5_nano python -m cembedding` — the download
+`pip install ".[onnx]"`, then `cembedding-download-model --model bge-m3`
+and `EMBEDDING_PROVIDER=onnx_bge_m3 python -m cembedding` — the download
 and the provider are not optional here any more than in the recipe above; a
 server started without them serves a different backend than the one just
 downloaded.
@@ -127,7 +134,11 @@ package out of uv's cache; for a server that has to come back after a reboot,
 
 ### 3. Register with the MCP client
 
-Pick an absolute `CPERSONA_DB_PATH` (e.g. `~/.claude/cpersona.db`).
+Pick an absolute `CPERSONA_DB_PATH` (e.g. `/home/you/.claude/cpersona.db`, with
+your own home directory). Write it out in full: `~` and `$HOME` are not
+expanded, because the client starts the server without a shell, and the
+server would create a literal `~` directory under whatever directory the
+client was started in.
 
 **Claude Code:**
 
@@ -197,13 +208,14 @@ The block (keep it verbatim apart from the substitution — it is budgeted at
 is chosen to change behavior the agent would *not* show by default):
 
 ```markdown
-<!-- BEGIN cpersona-policy v5 (managed by the cpersona-memory skill; re-run the skill to update) -->
+<!-- BEGIN cpersona-policy v6 (managed by the cpersona-memory skill; re-run the skill to update) -->
 ## CPersona memory policy
 
-Use the CPersona MCP tools proactively with `agent_id="<AGENT_ID>"` — never wait to be asked.
+Use the CPersona MCP tools proactively with `agent_id="<AGENT_ID>"` — never wait to be asked. A tool
+your list does not show is an operation of `read_ops`, `write_ops` or `destructive_ops`, same name.
 
 **Session start** → `reconstruct(agent_id, query="<opening-topic keywords>")` before the first
-substantive action; with no topic yet, `recall(agent_id, query="", limit=10)` for the latest.
+substantive action; with no topic yet, `query=""` returns the latest memories, newest first.
 `deep=true` when the first pass comes back thin. Skip only for trivial one-shot questions.
 
 **Answering from memory** → `reconstruct(agent_id, query)`, not `recall`: 10 items by default, each
@@ -224,8 +236,8 @@ turns>, summary=…, keywords=…, resolved=…)`, computing `summary` and `keyw
 **"Don't save this" / benchmark sessions** → `pause_persistence(ttl_seconds=1800)`;
 `resume_persistence()` (or TTL expiry) restores. Reads still answer, minus the writes inside them.
 
-**Degraded mode** — if a `recall` response carries an `advisory` field, surface it to the user
-and follow its runbook. Never quietly serve keyword-only recall.
+**Degraded mode** — if a `reconstruct` or `recall` response carries an `advisory` field, surface it
+to the user and follow its runbook. Never quietly serve keyword-only recall.
 
 **Quality** — recall feels off → `set_recall_precision` (strict/balanced/lenient), the one policy
 knob; after large corpus changes `calibrate_threshold(agent_id)`; monthly `check_health(agent_id, fix=true)`.
@@ -233,9 +245,8 @@ knob; after large corpus changes `calibrate_threshold(agent_id)`; monthly `check
 **If this client keeps a memory file that loads every session** (Claude Code's `MEMORY.md`), use it
 as the deterministic index over this store: one line per memory — `- <slug> — <the sentence that
 changes behaviour>` — with the body stored here under the id `memory-index:<slug>` and content
-starting `[<slug>]`, so a line tells you what to `recall`. Recall is ranked and may not surface a
-memory; the index always arrives. Its size cap fails **silently** when exceeded, so consolidate at
-80%, not at the limit. Never migrate existing memories into this store without asking first.
+starting `[<slug>]`, so a line tells you what to `recall`. Its size cap fails **silently** when
+exceeded, so consolidate at 80%. Never migrate existing memories into this store without asking.
 
 Details, setup, and troubleshooting: the `cpersona-memory` skill.
 <!-- END cpersona-policy -->
@@ -256,6 +267,10 @@ than a general "it works":
   `agent_id` — or the user declined it, and knows that without it the next
   session has no way to learn which `agent_id` to use.
 
+Then ask whether the user keeps memories in another system (a chat
+assistant's memory, a `MEMORY.md`, an Obsidian vault, another memory server).
+If they do, the `cpersona-onboarding` skill brings them over.
+
 ---
 
 ## Usage
@@ -263,12 +278,22 @@ than a general "it works":
 Once connected, follow these triggers **proactively** — do not wait to be asked.
 Use the `agent_id` chosen at setup (step 3) on every call.
 
+Your tool list is one of two. A store created by a recent server shows six tools
+(`store`, `reconstruct`, `get_contents`, `archive_episode`, `update_memory`,
+`delete_memory`) and three gateways; every other tool this skill names is then an
+operation of a gateway under the same name — `read_ops(op="list_memories",
+args={...})`, `write_ops(op="lock_memory", args={...})` — and `read_ops(op="describe",
+args={"op": "<name>"})` returns its full description. A store that was already in
+use shows every tool directly. `CPERSONA_TOOL_SURFACE` (`default` / `full`) in the
+client's MCP entry chooses; do not change it unless the user asks.
+
 ### Mandatory triggers
 
-1. **Session start** → `recall(agent_id, query="<keywords from the user's
-   opening topic, or ''>", limit=10)` before the first substantive action, so
-   you start with relevant past context. Use `recall_with_context` instead when
-   you already hold conversation history (it de-dupes and merges automatically).
+1. **Session start** → `reconstruct(agent_id, query="<keywords from the user's
+   opening topic, or ''>")` before the first substantive action, so you start
+   with relevant past context; an empty query returns the latest memories,
+   newest first. Use `recall_with_context` instead when you already hold
+   conversation history (it de-dupes and merges automatically).
    Use `deep=true` when the first pass comes back thin: it halves the
    quality gate, so weaker matches are admitted. It does not widen the
    scan window (`CPERSONA_MAX_MEMORIES`).
@@ -337,11 +362,11 @@ Use the `agent_id` chosen at setup (step 3) on every call.
 together (versions of one record, one conversational burst, an episode and what
 it covers) bundled, each quoted verbatim with the rows behind it in `claims`.
 
-- **Use it mid-session**, when you go back for context. `count` caps the items
-  returned and nothing else: the search depth (`top_k`, 20 by default) does not
-  shrink with it, whereas `recall`'s `limit` is also each retriever's depth.
-  Session start stays `recall`, as does any call that needs `exclude_contents`
-  or the raw rows.
+- **Use it at session start and whenever you go back for context.** `count`
+  caps the items returned and nothing else: the search depth (`top_k`, 20 by
+  default) does not shrink with it, whereas `recall`'s `limit` is also each
+  retriever's depth. `recall` is for a call that needs `exclude_contents` or
+  the raw rows.
 - **No score comes back.** An item being returned is not evidence that it is
   relevant: with `count=3`, two unrelated items is a normal answer. Read them.
 - **Read further smallest first.** A cut quote from a long record carries
@@ -408,7 +433,8 @@ afterwards.
 ### Maintenance (low frequency)
 
 - `check_health(agent_id, fix=true)` — deterministic integrity-check registry
-  + auto-repair. The tool description states the current check count and which
+  + auto-repair (through the gateways the repairing form is
+  `destructive_ops(op="repair_health")`, and `read_ops`'s `check_health` only reads). The tool description states the current check count and which
   findings gate; the verdict is `status` (healthy / degraded / unhealthy).
 - `deep_check(agent_id, fix=true)` — semantic quality pass.
 - `get_session_findings()` — pull the findings `check_health` computes, whole-database
@@ -465,10 +491,15 @@ of the whole site is at <https://cloto-dev.github.io/CPersona/llms.txt>.
   `CPERSONA_VECTOR_REACH` above it or set `CPERSONA_FAR_SEATS_ENABLED=true`;
   widening the window costs recall on recent memories.
 - **Backup is not `cp`**: the DB runs WAL — use
-  `sqlite3 /absolute/path/cpersona.db ".backup 'b.db'"` (or `VACUUM INTO`) —
-  substitute the path you set as `CPERSONA_DB_PATH` in the client config, which
-  is not exported into your shell — and keep the live DB
-  out of cloud-sync folders.
+  `(umask 077; rm -f "$HOME/cpersona-backup.db" && sqlite3 /absolute/path/cpersona.db ".backup '$HOME/cpersona-backup.db'")`
+  (or `VACUUM INTO` in the same form) — substitute the path you set as
+  `CPERSONA_DB_PATH` in the client config, which is not exported into your
+  shell. The copy holds every agent's memories: keep it owner-only at an
+  absolute path, never inside the project you are in. Removing an earlier copy
+  first puts the snapshot in a new file, which `umask 077` makes owner-only;
+  `.backup` into a file already there keeps that file's mode, and anyone who
+  holds it open reads the new copy.
+  Keep the live DB out of cloud-sync folders.
 - **Indexing documents into CPersona?** Use a dedicated `agent_id` and the
   rebuild or content-hash patterns in the runbook — and recalibrate after
   `delete_agent_data` (it drops calibration state too).
@@ -492,9 +523,10 @@ of the whole site is at <https://cloto-dev.github.io/CPersona/llms.txt>.
 | Portability | `export_memories`, `import_memories`, `merge_memories` |
 | Channels / multi-user | `migrate_channel_axis` (plus `channel` on `store` / `recall`, and `source_id` on `recall` — a write carries its producer in `source.id` (`message.source.id` before 2.6.6), which `recall(source_id=…)` prefix-matches) |
 | Health | `check_health`, `deep_check`, `get_session_findings`, `get_queue_status` |
-| Dashboard | `open_dashboard` — when the person wants to see their memories, open the read-only dashboard and give them the `url` it returns (stdio only) |
+| Dashboard | `open_dashboard` (deprecated, removed in 2.7) — when the person wants to see their memories, open the read-only dashboard and give them the `url` it returns; also tell them `cpersona dashboard` opens it without an agent |
 | Server version | `check_update` — is a newer (or a withdrawn) release of the server itself in play; installing one is opt-in and needs a restart |
 | Operator context | `get_operating_context` |
+| Gateways | `read_ops`, `write_ops`, `destructive_ops` — when the tool list shows only `store`, `reconstruct`, `get_contents`, `archive_episode`, `update_memory`, `delete_memory` and these three, every other tool above is an operation of one of them under the same name: `read_ops(op="list_memories", args={...})`. `read_ops(op="describe", args={"op": "<name>"})` returns an operation's full description and arguments |
 
 Argument details live in each tool's MCP description; the grouped reference
 with the contract each tool can surprise you with is
@@ -565,11 +597,11 @@ and the backfill for rows written while the backend was down.
 
 ## Key facts
 
-- Schema v21 (auto-migrating) · ~45,284 LOC Python across focused modules · MIT.
+- Schema v21 (auto-migrating) · ~48,744 LOC Python across focused modules · MIT.
 - Zero LLM dependency at the storage layer → deterministic, no API cost.
-- Single SQLite file → the user owns their memory; back it up with
-  `sqlite3 /absolute/path/cpersona.db ".backup 'backup.db'"`, substituting the
-  path from the client config (WAL-safe — a plain `cp` of a live DB is not).
+- Single SQLite file → the user owns their memory; back it up with the
+  owner-only `.backup` recipe under Operating knowledge (WAL-safe — a plain
+  `cp` of a live DB is not).
 - Benchmarked on LMEB (22 retrieval tasks, Mean NDCG@10). The measured figures
   and the regime behind them live in the
   [benchmarks](https://cloto-dev.github.io/CPersona/) — cite those rather than a

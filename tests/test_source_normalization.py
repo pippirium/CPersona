@@ -20,6 +20,7 @@ contract:
 """
 
 import json
+import types
 
 import pytest
 import pytest_asyncio
@@ -466,7 +467,7 @@ def test_store_schema_accepts_the_legacy_shapes_the_seam_folds():
     assert normalize_source(None) == (None, False)
 
 
-def test_alias_summary_tracks_the_mapping_table():
+def test_alias_summary_tracks_the_mapping_table(monkeypatch):
     """Adding an alias changes the generated sentence — the C26 doc-drift
     class (prose stating a rule the code stopped implementing) cannot recur
     for this surface without the generator itself being bypassed."""
@@ -475,6 +476,28 @@ def test_alias_summary_tracks_the_mapping_table():
     baseline = utils.source_type_alias_summary()
     assert "'assistant'" in baseline and "'Agent'" in baseline
     assert "'user'" not in baseline  # case variants are implied, not enumerated
+
+    # Every folded spelling in the live table is named in the sentence. A
+    # summary that skips an alias tells callers a legacy spelling is rejected
+    # when the write seam actually folds it.
+    for alias, canon in utils._TYPE_ALIASES.items():
+        if alias != canon.lower():
+            assert f"'{alias}'" in baseline, (alias, baseline)
+
+    # Adding an alias to the table must reach the sentence. A summary that is
+    # a frozen copy of today's output still contains every substring above,
+    # but it keeps describing the old table after the mapping grows.
+    monkeypatch.setitem(utils._TYPE_ALIASES, "bot", "Agent")
+    grown = utils.source_type_alias_summary()
+    assert grown != baseline
+    assert "'ai' / 'assistant' / 'bot' are normalized to 'Agent'" in grown, grown
+
+    # Removing an alias must drop it from the sentence too, or the prose keeps
+    # promising a fold the seam no longer performs.
+    monkeypatch.delitem(utils._TYPE_ALIASES, "session")
+    shrunk = utils.source_type_alias_summary()
+    assert "'session'" not in shrunk, shrunk
+    assert "'System'" not in shrunk, shrunk
 
 
 # ---------------------------------------------------------------------------
@@ -502,7 +525,7 @@ def test_serde_inner_int_is_left_untouched():
 
 
 @pytest.mark.asyncio
-async def test_fix_counts_unparseable_source_as_unmapped_not_mapped(clean_db):
+async def test_fix_counts_unparseable_source_as_unmapped_not_mapped(clean_db, monkeypatch):
     """A row whose source is valid JSON to SQLite but not a JSON *object* the
     mapper understands must land in `unmapped` and stay byte-identical —
     check_invalid_json owns that row, and counting it as mapped would claim a
@@ -524,3 +547,107 @@ async def test_fix_counts_unparseable_source_as_unmapped_not_mapped(clean_db):
         "SELECT source FROM memories WHERE agent_id = 'c24'"
     )
     assert rows[0][0] == "17", "an unrecognised source must survive the fixer verbatim"
+
+    # The per-row parse guard itself. SQLite's json_valid() filter means no
+    # stored value reaches Python unparseable as a JSONDecodeError (the nesting
+    # depth gap raises RecursionError and is tested below), so a decoder that rejects
+    # one row stands in for a parser disagreement. The row holds a source the
+    # mapper WOULD fold if it were read; a guard that counted the parse
+    # failure as a repair reports mapped=1 and overwrites the row with a
+    # fabricated value instead of leaving it for check_invalid_json.
+    unreadable = '{"type":"user","id":"u-parse"}'
+    real_loads = json.loads
+
+    def _loads(raw, *args, **kwargs):
+        if raw == unreadable:
+            raise json.JSONDecodeError("rejected for this test", raw, 0)
+        return real_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(
+        checks,
+        "json",
+        types.SimpleNamespace(
+            loads=_loads, dumps=json.dumps, JSONDecodeError=json.JSONDecodeError
+        ),
+    )
+    async with transaction() as db_tx:
+        await db_tx.execute(
+            "INSERT INTO memories (agent_id, content, source, timestamp) "
+            "VALUES ('c24-parse', 'unreadable source', ?, 't')",
+            (unreadable,),
+        )
+        ran = await checks.check_invalid_source_type(db_tx, "c24-parse", fix=True)
+
+    assert ran and ran[0]["count"] == 1, ran
+    assert ran[0]["mapped"] == 0 and ran[0]["unmapped"] == 1, ran
+    rows = await clean_db.execute_fetchall(
+        "SELECT source FROM memories WHERE agent_id = 'c24-parse'"
+    )
+    assert rows[0][0] == unreadable, "a source that failed to parse must not be rewritten"
+
+
+@pytest.mark.asyncio
+async def test_deeply_nested_source_is_unmapped_not_a_crashed_check(clean_db, monkeypatch):
+    """bug-928: SQLite's json_valid() accepts nesting up to 1000 levels, while
+    on Python 3.11 json.loads raises RecursionError (not JSONDecodeError)
+    somewhat before that. Such a row passes the check's json_valid(source)
+    filter, so the per-row parse must treat the RecursionError like any other
+    unparseable source: count the row as unmapped, leave it as it is, and keep
+    classifying the rest. Letting it escape turned the whole check into
+    check_crashed and hid every other offending row behind it. From Python 3.12
+    json.loads reads 1000 levels, so there the parse is made to raise for this
+    one value as 3.11's does."""
+    from cpersona.database import transaction
+
+    depth = 1000
+    deep = '{"a":' * depth + "1" + "}" * depth
+    try:
+        json.loads(deep)
+    except RecursionError:
+        pass
+    else:
+        real = json.loads
+
+        def loads(s, *args, **kwargs):
+            if s == deep:
+                raise RecursionError("maximum recursion depth exceeded while decoding a JSON object from a unicode string")
+            return real(s, *args, **kwargs)
+
+        monkeypatch.setattr(json, "loads", loads)
+    with pytest.raises(RecursionError):
+        json.loads(deep)
+    rows = await clean_db.execute_fetchall("SELECT json_valid(?)", (deep,))
+    assert rows[0][0] == 1, "the row must be one SQLite calls valid JSON"
+
+    mappable = '{"type":"user","id":"u-beside-deep"}'
+    async with transaction() as db_tx:
+        await db_tx.execute(
+            "INSERT INTO memories (agent_id, content, source, timestamp) "
+            "VALUES ('b928', 'deep source', ?, 't')",
+            (deep,),
+        )
+        await db_tx.execute(
+            "INSERT INTO memories (agent_id, content, source, timestamp) "
+            "VALUES ('b928', 'mappable source', ?, 't')",
+            (mappable,),
+        )
+        dry = await checks.check_invalid_source_type(db_tx, "b928", fix=False)
+        assert dry and dry[0]["count"] == 2, dry
+        assert dry[0]["repairable"] == 1, dry
+
+        issues, _summary = await checks.run_health_checks(
+            db_tx, "b928", False, checks=["invalid_source_type"]
+        )
+        assert not [i for i in issues if i.get("type") == "check_crashed"], issues
+        assert [i["count"] for i in issues if i.get("type") == "invalid_source_type"] == [2], issues
+
+        ran = await checks.check_invalid_source_type(db_tx, "b928", fix=True)
+
+    assert ran and ran[0]["count"] == 2, ran
+    assert ran[0]["mapped"] == 1 and ran[0]["unmapped"] == 1, ran
+    assert ran[0]["remaining"] == 1, ran
+    rows = await clean_db.execute_fetchall(
+        "SELECT content, source FROM memories WHERE agent_id = 'b928' ORDER BY id"
+    )
+    assert rows[0] == ("deep source", deep), "the deep row must be left as it is"
+    assert json.loads(rows[1][1]) == {"type": "User", "id": "u-beside-deep"}, rows[1]

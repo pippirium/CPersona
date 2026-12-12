@@ -53,6 +53,7 @@ from cpersona import (  # noqa: E402
 )
 from cpersona._vendored_mcp_common.embedding_client import EmbeddingClient  # noqa: E402
 from cpersona.database import get_db  # noqa: E402
+from cpersona.isolation import isolation_where  # noqa: E402
 from test_oauth_verification import (  # noqa: E402
     ISSUER,
     NAMESPACED,
@@ -240,25 +241,41 @@ def _verifier(idp):
 async def test_array_scope_claim_does_not_raise(idp):
     """RFC 9068 only RECOMMENDS the space-delimited string; an array must be
     refused (None) or folded, never raised: verify_token's contract says every
-    rejection returns None (cpersona/oauth.py:186-192)."""
+    rejection returns None (cpersona/oauth.py:186-192). The shipped answer is to
+    fold it, and that is pinned too."""
     token = idp.mint(scope=["cpersona:read", "cpersona:write"])
     try:
         result = await _verifier(idp).verify_token(token)
     except Exception as exc:  # noqa: BLE001
         pytest.fail(f"verify_token raised {type(exc).__name__}: {exc}")
     assert result is None or list(result.scopes) == ["cpersona:read", "cpersona:write"]
+    # The array shape is folded, not refused: a legal token from an issuer that
+    # mints scope as a JSON array must authenticate with every scope it names.
+    # Without this, an array that raises inside the identity build is turned
+    # into a None by the refusal path and the token is silently rejected.
+    assert result is not None, "a legal array-scope token was refused"
+    assert list(result.scopes) == ["cpersona:read", "cpersona:write"], result.scopes
 
 
 @pytest.mark.asyncio
 async def test_fractional_exp_claim_does_not_raise(idp):
     """RFC 7519 NumericDate permits a fractional seconds portion; the SDK's
     AccessToken.expires_at is `int | None` (cpersona/oauth.py:270)."""
-    token = idp.mint(exp=time.time() + 300.5)
+    # A fractional part above one half, so rounding and ceiling both land on a
+    # different whole second than truncation does.
+    exp = int(time.time()) + 300.75
+    token = idp.mint(exp=exp)
     try:
         result = await _verifier(idp).verify_token(token)
     except Exception as exc:  # noqa: BLE001
         pytest.fail(f"verify_token raised {type(exc).__name__}: {exc}")
     assert result is None or isinstance(result.expires_at, int)
+    # A conforming issuer's token must be accepted, not refused: a float exp
+    # handed to the model unconverted is rejected and comes back as None.
+    assert result is not None, "a legal fractional-exp token was refused"
+    # The expiry is truncated to whole seconds, which moves it earlier and so
+    # can never extend the token's life; rounding up would.
+    assert result.expires_at == int(exp), (result.expires_at, exp)
 
 
 @pytest.mark.asyncio
@@ -280,6 +297,12 @@ async def test_array_scope_through_the_assembled_app(oauth_on, monkeypatch, tmp_
     except Exception as exc:  # noqa: BLE001
         pytest.fail(f"ESCAPED THE APP: {type(exc).__name__}: {exc} (reached={reached})")
     assert status in (200, 401), f"unexpected status {status}"
+    # The folded array must carry the token through the whole stack: a 401 is an
+    # HTTP status too, so an app that turns the array into a refusal (a 401 from
+    # the identity build) would satisfy the line above while locking out every
+    # issuer that mints scope as a JSON array.
+    assert status == 200, f"a legal array-scope token was refused with {status}"
+    assert reached == ["/mcp"], f"the request never reached the MCP endpoint: {reached}"
 
 
 # ==========================================================================
@@ -624,6 +647,22 @@ async def test_health_check_reports_an_index_holding_a_deleted_row(corpus):
         "would still score an id the database no longer holds"
     )
 
+    # Two more indexed rows deleted, so the deletes alone exceed the file's tail
+    # ratio (3 > 12 * INDEX_TAIL_RATIO).
+    others = [r[0] for r in rows[1:3]]
+    assert len(others) + 1 > index.count * checks.INDEX_TAIL_RATIO, "probe needs the deletes past the ratio"
+    for row_id in others:
+        assert row_id <= index.watermark
+        assert (await admin_handlers.do_delete_memory(row_id, agent_id=AGENT_315))["ok"]
+    changed, refusal = await vector_index.changed_since_build(db, index, "memories")
+    assert refusal == "" and set(others + [victim]) <= set(changed.tolist()), (refusal, changed)
+    # While the log vouches for the file, a deleted row is answered by the log and
+    # read on no query, so the index stays in use and the check has nothing to say.
+    # A check that counted the deleted ids as rows read exactly would report a
+    # grown tail here, or one that distrusted any change would report a refusal.
+    issues = await checks.check_vector_index(db, AGENT_315, False)
+    assert [i for i in issues if i.get("table") == "memories"] == [], issues
+
     assert await vector_index.stop_logging(db)
     await db.commit()
     issues = await checks.check_vector_index(db, AGENT_315, False)
@@ -653,3 +692,41 @@ async def test_index_path_returns_the_same_rows_as_the_scan_after_a_delete(corpu
         f"the live scan returned {len(without_index)} rows "
         f"{[r['id'] for r in without_index]} after indexed row {victim} was deleted"
     )
+
+
+@pytest.mark.asyncio
+async def test_health_check_reports_rewritten_indexed_embeddings_as_rows_read_exactly(corpus):
+    """bug-514: an indexed row whose embedding is rewritten after the build is read
+    live on every query, so it counts toward how far behind the index is. Unlike a
+    deleted row, it still carries an embedding, so it is a row read exactly."""
+    db = corpus
+    await vector_index.start_logging()
+    assert (await vector_index.build_index(db, "memories"))["built"]
+    index = vector_index.load_index("memories")
+    rows = await db.execute_fetchall(
+        "SELECT id FROM memories WHERE agent_id = ? ORDER BY id", (AGENT_315,)
+    )
+    rewritten = [r[0] for r in rows[:3]]
+    assert all(row_id <= index.watermark for row_id in rewritten), "probe needs indexed rows"
+    assert len(rewritten) > index.count * checks.INDEX_TAIL_RATIO, "probe needs the rewrites past the ratio"
+
+    fresh = np.array(fake_embed_one("a rewritten vector"), dtype=np.float32).tobytes()
+    for row_id in rewritten:
+        await db.execute("UPDATE memories SET embedding = ? WHERE id = ?", (fresh, row_id))
+    await db.commit()
+
+    changed, refusal = await vector_index.changed_since_build(db, index, "memories")
+    assert refusal == "" and set(rewritten) == set(changed.tolist()), (refusal, changed)
+
+    # Nothing was written past the watermark, so the rewritten rows are the whole
+    # cost. A count that skipped the change log would report zero rows read
+    # exactly, and the check would stay silent while every query read the three
+    # rewritten rows from the live table.
+    iso = isolation_where(agent_id=None)
+    assert await vector_index.rows_read_exactly(db, index, "memories", iso, changed) == 3
+
+    issues = [i for i in await checks.check_vector_index(db, AGENT_315, False) if i.get("table") == "memories"]
+    assert [i["type"] for i in issues] == ["vector_index_tail_grown"], issues
+    assert issues[0]["rows_past_watermark"] == 0, issues
+    # The report names the rewritten rows, not only rows written since the build.
+    assert issues[0]["rows_read_exactly"] == len(rewritten), issues

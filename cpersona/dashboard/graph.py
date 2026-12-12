@@ -13,9 +13,10 @@ Three kinds of line join the points:
 
 Two views:
 
-- **A folder** (the same path and month as the list): every memory in it, with the
-  similar lines among them, as a notes app draws every note. ``MAX_NODES`` can bound
-  it to the newest few; unset, nothing is left out. The neighbours are found a block
+- **A folder** (the same path and month as the list): its memories, the newest
+  ``MAX_NODES``, with the similar lines among them, as a notes app draws its notes.
+  The answer says how many it holds, so the page says how many were left out.
+  Set to None, nothing is left out. The neighbours are found a block
   of ``NEIGHBOUR_BLOCK`` rows at a time, so the similarities held at once grow with
   the folder, not with its square.
 - **Around one memory**: the memory, its ``K`` nearest across the whole store, their
@@ -29,7 +30,9 @@ those three numbers, so it can be seen at most ``CACHE_SECONDS`` late. A store w
 vectors are larger than ``CACHE_MAX_BYTES`` is not held: each step reads it in chunks.
 """
 
+import json
 import os
+import sqlite3
 import threading
 import time
 
@@ -41,8 +44,13 @@ from cpersona.dashboard import store
 K = 3
 #: Cosine below which two memories are not called similar.
 FLOOR = 0.55
-#: Memories a folder view draws, the newest first; None draws every one.
-MAX_NODES: int | None = None
+#: Memories a folder view draws, the newest first; None draws every one. bug-968:
+#: bounded by default, since each one drawn is compared with every other. The page
+#: lays out more than 1,000 points by Barnes-Hut and strokes its lines in batches, so
+#: 5,000 points with their 20,000 or so lines stay drawable; a block of the
+#: neighbour search then holds 1,024 x 5,000 similarities (20 MB), whatever the
+#: store's size.
+MAX_NODES: int | None = 5_000
 #: Rows whose neighbours are found at once: bounds the similarities held to this many
 #: rows by the folder's size.
 NEIGHBOUR_BLOCK = 1024
@@ -96,13 +104,21 @@ def _signature(conn) -> tuple:
     )
 
 
+def _expire(cache: dict, now: float) -> None:
+    """Drop the entries older than CACHE_SECONDS (bug-819: they were never released)."""
+    for k in [k for k, v in cache.items() if now - v[1] >= CACHE_SECONDS]:
+        del cache[k]
+
+
 def _held(conn, db_path: str) -> dict | None:
     """Every vector of the store by width, from the cache when it is still the same store."""
     key = os.path.abspath(db_path)
     sig = _signature(conn)
-    if sig[3] > CACHE_MAX_BYTES:
-        return None
     with _lock:
+        _expire(_cache, time.monotonic())
+        if sig[3] > CACHE_MAX_BYTES:
+            _cache.pop(key, None)  # bug-819: a store grown past the cap keeps no old copy
+            return None
         hit = _cache.get(key)
         if hit and hit[0] == sig[:3] and time.monotonic() - hit[1] < CACHE_SECONDS:
             return hit[2]
@@ -171,31 +187,43 @@ def _nearest_across(conn, db_path, seeds: list[int], width: int, seed_vecs) -> d
         for col, seed in enumerate(seeds):
             column = sim[:, col]
             take = min(K + 1, len(column))
-            for j in np.argpartition(-column, take - 1)[:take]:
+            # bug-929: every row as similar as the cut is kept, so a tie is settled by id below.
+            cut = -np.partition(-column, take - 1)[take - 1]
+            for j in np.flatnonzero(column >= cut):
                 if int(ids[j]) != seed and column[j] >= FLOOR:
                     best[seed].append((float(column[j]), int(ids[j])))
+            # Only the K best can survive the final sort, so a long tie never piles up.
+            best[seed] = sorted(best[seed], key=lambda x: (-x[0], x[1]))[:K]
     # Highest first; equal scores by the lower id, so the answer does not depend on chunks.
     return {
         s: sorted(c, key=lambda x: (-x[0], x[1]))[:K] for s, c in best.items()
     }
 
 
+#: Ids asked for at a time, under SQLite's oldest limit on bound parameters.
+_ID_BATCH = 900
+
+
 def _declared(conn, mem_ids: set[int]) -> tuple[list[dict], list[dict]]:
     """Entity points and declared lines that touch the shown memories."""
     if not mem_ids or not store._has_table(conn, "entity_mentions"):
         return [], []
+    # bug-820: every read below is batched, under SQLite's limit on bound parameters.
     refs = [f"mem:{i}" for i in sorted(mem_ids)]
-    marks = ",".join("?" * len(refs))
-    mentions = conn.execute(
-        f"SELECT entity_id, ref FROM entity_mentions WHERE ref IN ({marks})", refs
-    ).fetchall()
+    mentions = []
+    for at in range(0, len(refs), _ID_BATCH):
+        part = refs[at : at + _ID_BATCH]
+        mentions += conn.execute(
+            f"SELECT entity_id, ref FROM entity_mentions WHERE ref IN ({','.join('?' * len(part))})",
+            part,
+        ).fetchall()
     ent_ids = sorted({m[0] for m in mentions})
     entities = []
-    if ent_ids:
-        emarks = ",".join("?" * len(ent_ids))
-        entities = conn.execute(
-            f"SELECT id, name, agent_id FROM entities WHERE id IN ({emarks}) ORDER BY id",
-            ent_ids,
+    for at in range(0, len(ent_ids), _ID_BATCH):
+        part = ent_ids[at : at + _ID_BATCH]
+        entities += conn.execute(
+            f"SELECT id, name, agent_id FROM entities WHERE id IN ({','.join('?' * len(part))}) ORDER BY id",
+            part,
         ).fetchall()
     known = {e[0] for e in entities}
     links = [
@@ -205,14 +233,17 @@ def _declared(conn, mem_ids: set[int]) -> tuple[list[dict], list[dict]]:
     ]
     ends = {("entity", i) for i in known} | {("mem", i) for i in mem_ids}
     # Through the subject index: a relation is drawn only when both of its ends are.
-    ent_list, mem_list = sorted(known), sorted(mem_ids)
-    for r in conn.execute(
-        "SELECT subject_kind, subject_id, predicate, object_kind, object_id FROM relations "
-        f"WHERE (subject_kind = 'entity' AND subject_id IN ({','.join('?' * len(ent_list))})) "
-        f"OR (subject_kind = 'mem' AND subject_id IN ({','.join('?' * len(mem_list))})) "
-        "ORDER BY id",
-        [*ent_list, *mem_list],
-    ):
+    rels = []
+    for kind, subjects in (("entity", sorted(known)), ("mem", sorted(mem_ids))):
+        for at in range(0, len(subjects), _ID_BATCH):
+            part = subjects[at : at + _ID_BATCH]
+            rels += conn.execute(
+                "SELECT id, subject_kind, subject_id, predicate, object_kind, object_id FROM relations "
+                f"WHERE subject_kind = ? AND subject_id IN ({','.join('?' * len(part))})",
+                [kind, *part],
+            ).fetchall()
+    rels.sort(key=lambda r: r[0])  # in declaration order, as one query read them
+    for _rid, *r in rels:
         a, b = (r[0], r[1]), (r[3], r[4])
         if a in ends and b in ends:
             name = {"entity": "e", "mem": "m"}
@@ -266,13 +297,14 @@ def folder(conn, path: list[str] | None = None, month: str = "") -> dict:
     """The memories of a folder and month (the newest MAX_NODES, when set), joined as above."""
     where, args = store._path_where(path or [])
     if month:
-        where.append("substr(timestamp, 1, 7) = ?")
+        # bug-821: the month of the UTC instant, as the memory list filters it.
+        where.append("substr(utc_time(timestamp), 1, 7) = ?")
         args.append(month)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     total = conn.execute(f"SELECT count(*) FROM memories{clause}", args).fetchone()[0]
     rows = conn.execute(
         "SELECT id, agent_id, timestamp, embedding FROM memories"
-        f"{clause} ORDER BY timestamp DESC, id DESC LIMIT ?",
+        f"{clause} ORDER BY utc_time(timestamp) DESC, id DESC LIMIT ?",
         [*args, -1 if MAX_NODES is None else MAX_NODES],
     ).fetchall()
     return _drawn(conn, rows, total, "folder")
@@ -298,31 +330,28 @@ def _drawn(conn, rows, total: int, view: str, **extra) -> dict:
     }
 
 
-#: Ids asked for at a time, under SQLite's oldest limit on bound parameters.
-_ID_BATCH = 900
-
-
 def members(conn, ids: list[int], view: str, **extra) -> dict:
     """These memories (the newest MAX_NODES, when set), drawn as a folder is."""
     dated = []
     for at in range(0, len(ids), _ID_BATCH):
         part = ids[at : at + _ID_BATCH]
         dated += conn.execute(
-            f"SELECT id, timestamp FROM memories WHERE id IN ({','.join('?' * len(part))})",
+            f"SELECT id, utc_time(timestamp) FROM memories WHERE id IN ({','.join('?' * len(part))})",
             part,
         ).fetchall()
-    dated.sort(key=lambda r: (r[1], r[0]), reverse=True)
+    # bug-821: newest by the instant; a time that cannot be read sorts last.
+    dated.sort(key=lambda r: (r[1] or "", r[0]), reverse=True)
     keep = [r[0] for r in dated[:MAX_NODES]]
     rows = []
     # Batched like the ids above: undrawn by a cap, a group can hold thousands.
     for at in range(0, len(keep), _ID_BATCH):
         part = keep[at : at + _ID_BATCH]
         rows += conn.execute(
-            "SELECT id, agent_id, timestamp, embedding FROM memories "
+            "SELECT id, agent_id, timestamp, embedding, utc_time(timestamp) AS utc FROM memories "
             f"WHERE id IN ({','.join('?' * len(part))})",
             part,
         ).fetchall()
-    rows.sort(key=lambda r: (r["timestamp"], r["id"]), reverse=True)
+    rows.sort(key=lambda r: (r["utc"] or "", r["id"]), reverse=True)
     return _drawn(conn, rows, len(dated), view, **extra)
 
 
@@ -383,7 +412,7 @@ def around(conn, db_path: str, memory_id: int, hops: int = DEFAULT_HOPS) -> dict
     marks = ",".join("?" * len(reached))
     rows = conn.execute(
         f"SELECT id, agent_id, timestamp FROM memories WHERE id IN ({marks}) "
-        "ORDER BY timestamp DESC, id DESC",
+        "ORDER BY utc_time(timestamp) DESC, id DESC",
         list(reached),
     ).fetchall()
     return {
@@ -397,7 +426,100 @@ def around(conn, db_path: str, memory_id: int, hops: int = DEFAULT_HOPS) -> dict
     }
 
 
+# ---- The network of a folder, answered from the last picture
+#
+# Finding every memory's nearest takes about a second on a small server at several
+# thousand memories, and agents write often, so a picture computed per request made
+# opening the network slow almost every time. A folder's picture is kept per viewer;
+# when the store has changed since, the kept one is answered at once and a new one is
+# computed in the background for the next request. Only a picture never computed for
+# that viewer (after a start, or for a folder not opened before) makes a request wait.
+
+#: A kept picture is recomputed in the background at least this often, to catch a
+#: record changed in place, which the signature below does not see.
+PICTURE_SECONDS = 600
+#: Pictures kept at once (viewer, folder and month); the least recently used goes first.
+PICTURE_MAX = 16
+
+_pictures_lock = threading.Lock()
+# (cache key, path, month) -> (signature, made at, picture)
+_pictures: dict[tuple, tuple] = {}
+_refreshing: set[tuple] = set()
+
+
+def _picture_signature(conn) -> tuple:
+    """What a viewer's network is drawn from, cheaply: the memories, mentions and
+    relations they can see (count, highest id and sum of ids of each)."""
+    sig = [tuple(conn.execute("SELECT count(*), max(id), total(id) FROM memories").fetchone())]
+    for table in ("entity_mentions", "relations"):
+        try:
+            sig.append(tuple(conn.execute(f"SELECT count(*), max(rowid), total(rowid) FROM {table}").fetchone()))
+        except sqlite3.OperationalError:  # a store from before the table
+            sig.append(None)
+    return tuple(sig)
+
+
+def _keep(at: tuple, sig: tuple, picture: dict) -> None:
+    with _pictures_lock:
+        _pictures.pop(at, None)
+        _pictures[at] = (sig, time.monotonic(), picture)
+        while len(_pictures) > PICTURE_MAX:
+            _pictures.pop(next(iter(_pictures)))
+
+
+def _refresh(at: tuple, db_path: str, scope, path: list, month: str) -> None:
+    """Compute one picture again on a connection of its own, narrowed as the request's was."""
+    try:
+        conn = store.open_store(db_path)
+        try:
+            if scope is not None:
+                scope.apply(conn)
+            with conn:
+                _keep(at, _picture_signature(conn), folder(conn, path, month))
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - the kept picture stays; the next request tries again
+        pass
+    finally:
+        with _pictures_lock:
+            _refreshing.discard(at)
+
+
+def folder_picture(conn, db_path: str, key: str, scope, path: list, month: str) -> dict:
+    """``folder``, answered from the picture kept for this viewer (``key`` names the
+    store and the viewer's scope, so a picture is never shown to another viewer)."""
+    at = (key, json.dumps(path), month)
+    sig = _picture_signature(conn)
+    with _pictures_lock:
+        kept = _pictures.get(at)
+        if kept is not None:
+            _pictures[at] = _pictures.pop(at)  # the most recently used goes last
+            stale = kept[0] != sig or time.monotonic() - kept[1] >= PICTURE_SECONDS
+            if stale and at not in _refreshing:
+                _refreshing.add(at)
+                threading.Thread(target=_refresh, args=(at, db_path, scope, path, month), daemon=True).start()
+            return kept[2]
+    picture = folder(conn, path, month)
+    _keep(at, sig, picture)
+    return picture
+
+
+def warm(db_path: str, key: str, scope) -> None:
+    """Start computing the whole store's picture for this viewer in the background,
+    unless it is kept or under way: the page asks for the overview first, so the
+    network is usually ready by the time it is opened."""
+    at = (key, json.dumps([]), "")
+    with _pictures_lock:
+        if at in _pictures or at in _refreshing:
+            return
+        _refreshing.add(at)
+    threading.Thread(target=_refresh, args=(at, db_path, scope, [], ""), daemon=True).start()
+
+
 def clear_cache() -> None:
-    """Drop the held vectors (tests, and a store that was replaced on disk)."""
+    """Drop the held vectors and pictures (tests, and a store that was replaced on disk)."""
     with _lock:
         _cache.clear()
+    with _pictures_lock:
+        _pictures.clear()
+        _refreshing.clear()

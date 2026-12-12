@@ -77,6 +77,12 @@ DOC_FILES = [
     # reader pairs with a client memory file, and it is read while someone is
     # about to move a corpus, so a stale argument name there costs data.
     ROOT / "plugin" / "skills" / "cpersona-memory" / "references" / "always-loaded-index.md",
+    # The onboarding skill and its references name store arguments, tool names
+    # and file locations for someone about to move a whole corpus, so a stale
+    # one there writes data to the wrong place or under the wrong key.
+    ROOT / "plugin" / "skills" / "cpersona-onboarding" / "SKILL.md",
+    ROOT / "plugin" / "skills" / "cpersona-onboarding" / "references" / "sources.md",
+    ROOT / "plugin" / "skills" / "cpersona-onboarding" / "references" / "cloud-memories.md",
     ROOT / "docs" / "index.md",
     ROOT / "docs" / "getting-started.md",
     ROOT / "docs" / "architecture.md",
@@ -87,6 +93,8 @@ DOC_FILES = [
     ROOT / "docs" / "configuration.md",
     ROOT / "docs" / "faq.md",
     ROOT / "docs" / "quality-assurance.md",
+    # bug-838: the upgrade guide states the schema version a migration ends at.
+    ROOT / "docs" / "upgrading-to-2.6.md",
     ROOT / "docs" / "llms.txt",
     # Translations restate the same measurable claims, so they rot the same
     # way. The checks below key on `CPERSONA_*` cells and on the numbers
@@ -101,6 +109,7 @@ DOC_FILES = [
     ROOT / "docs" / "roadmap.ja.md",
     ROOT / "docs" / "tools.ja.md",
     ROOT / "docs" / "quality-assurance.ja.md",
+    ROOT / "docs" / "upgrading-to-2.6.ja.md",
 ]
 
 # Packaging manifests are not docs, but they carry the same current-state
@@ -388,6 +397,12 @@ TOOL_COUNT_CLAIMS = (
 )
 
 
+SCHEMA_VERSION_CLAIMS = re.compile(
+    r"(?<!from )\b[Ss]chema version (\d+)\b"
+    r"|スキーマのバージョン\s*(\d+)(?!\d)(?!\s*から)"
+)
+
+
 def check_tool_and_schema_claims(tool_count: int, schema_version: int) -> None:
     # `tool_count` is measured and printed for the log, but no page may state it:
     # the number was kept true everywhere this gate could read and went stale on
@@ -407,16 +422,27 @@ def check_tool_and_schema_claims(tool_count: int, schema_version: int) -> None:
         for m in re.finditer(r"\b[Ss]chema v(\d+)\b", text):
             if int(m.group(1)) != schema_version:
                 fail(f"{rel}: claims '{m.group(0)}' but SCHEMA_VERSION is {schema_version}")
+        # bug-838: the spelled-out forms too. A table row and a migration's
+        # starting point ("from schema version 13", and the Japanese form ending
+        # in "kara") are history, not a claim about the current schema.
+        for line in text.splitlines():
+            if line.lstrip().startswith("|"):
+                continue
+            for m in SCHEMA_VERSION_CLAIMS.finditer(line):
+                if int(m.group(1) or m.group(2)) != schema_version:
+                    fail(f"{rel}: claims '{m.group(0)}' but SCHEMA_VERSION is {schema_version}")
 
 
 def check_manifest_version(project_version: str) -> None:
     """The registry manifest must name the version this tree builds.
 
-    server.json is published to the MCP registry by hand, so nothing in CI
+    server.json was published to the MCP registry by hand, so nothing in CI
     ever forced it to move: it was last caught up to 2.5.4 and sat there
     through two finals while pyproject went on. Tying it to pyproject makes
     the catch-up automatic — the release commit that bumps one has to bump
     the other or this fails — rather than a step someone has to remember.
+    publish.yml now lists a final tag in the registry from this file, and
+    refuses when its version is not the tag's.
 
     Both the top-level version and every package entry are checked: they are
     separate fields, and a bump that moves one and not the other publishes a

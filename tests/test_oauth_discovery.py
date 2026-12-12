@@ -51,10 +51,15 @@ def oauth_on(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _deactivate_acl():
-    """Every test leaves the process in legacy mode."""
+def _deactivate_acl(monkeypatch):
+    """Every test leaves the ACL state as it found it.
+
+    monkeypatch restores the earlier values; forcing None here would itself
+    change the state when a test ran under an active config.
+    """
+    monkeypatch.setattr(acl, "_active_config", acl._active_config)
+    monkeypatch.setattr(acl, "_active_ledger", acl._active_ledger)
     yield
-    acl.activate(None)
 
 
 def _make_app(auth_token="s3cret", acl_config=None):
@@ -493,7 +498,11 @@ async def test_resource_is_published_exactly_as_configured(monkeypatch, configur
 @pytest.mark.asyncio
 async def test_several_authorization_servers_keep_their_own_spelling(monkeypatch):
     """Order and spelling are both part of the identifier list."""
-    configured = ["https://first.example", "https://second.example/", "https://third.example/t"]
+    # Neither ascending nor descending: a list that is already sorted would
+    # still match after the server re-sorted it, so the configured order would
+    # go unchecked.
+    configured = ["https://third.example/t", "https://first.example", "https://second.example/"]
+    assert configured not in (sorted(configured), sorted(configured, reverse=True))
     monkeypatch.setattr(config, "OAUTH_RESOURCE", RESOURCE)
     monkeypatch.setattr(config, "OAUTH_AUTHORIZATION_SERVERS", " ".join(configured))
     monkeypatch.setattr(config, "OAUTH_SCOPES", "")

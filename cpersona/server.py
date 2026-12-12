@@ -24,31 +24,40 @@ import contextlib
 import copy
 import hmac
 import ipaddress
+import json
 import logging
 import os
+import re
 import sys
+import time
 import webbrowser
 from collections.abc import Callable
 from typing import NamedTuple
 from urllib.parse import urlparse
 
+import jsonschema
 from mcp.server.stdio import stdio_server
-from mcp.types import ToolAnnotations
+from mcp.types import ListToolsRequest, ServerResult, ToolAnnotations
 from pydantic import AnyHttpUrl, ValidationError
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
+from cpersona import __version__
 from cpersona import acl
 from cpersona import associations as associations_module
+from cpersona import batch
 from cpersona import block_index
 from cpersona import blocks
 from cpersona import excerpts
 from cpersona import folders as folders_module
+from cpersona.dashboard import api as dashboard_api
 from cpersona.dashboard import embedded as dashboard_embedded
 from cpersona.dashboard import remote as dashboard_remote
 from cpersona.dashboard import scope as dashboard_scope
 from cpersona.dashboard import store as dashboard_store
+from cpersona.dashboard import web as dashboard_web
 from cpersona import tokens as tokens_module
 from cpersona import generation
+from cpersona import recall_log
 from cpersona._vendored_mcp_common import no_persist
 # Re-exported: benchmarks/benchmark_latency.py imports the client from here; the
 # server itself builds one through vector.build_embedding_client().
@@ -56,14 +65,17 @@ from cpersona._vendored_mcp_common.embedding_client import EmbeddingClient  # no
 from cpersona._vendored_mcp_common.mcp_utils import ToolRegistry, install_mgp_validation_filter
 from cpersona._vendored_mcp_common.validation import validate_int, validate_str
 
+from cpersona import service
 from cpersona import session
 from cpersona import tasks
+from cpersona import tool_surface
 from cpersona import vector
 from cpersona import vector_index
 from cpersona.admin_handlers import (
     DIRECTORY_LEVELS,
     LIST_EPISODES_MAX_ROWS,
     LIST_MEMORIES_MAX_ROWS,
+    MERGE_MAX_SOURCE_ROWS,
     do_calibrate_threshold,
     do_delete_agent_data,
     do_delete_episode,
@@ -108,13 +120,14 @@ from cpersona.maintenance_handlers import (
     do_migrate_channel_axis,
 )
 from cpersona.memory_handlers import (
+    _key_field_too_long,
     do_archive_episode,
     do_get_contents,
     do_recall,
     do_recall_with_context,
     do_store,
 )
-from cpersona.reconstruct import do_reconstruct
+from cpersona.reconstruct import MODE_LITE, do_reconstruct
 from cpersona import checks as checks_module
 from cpersona.checks import HEALTH_CHECK_NAMES
 from cpersona.utils import CANONICAL_SOURCE_TYPES, error_response, lone_surrogate_in, source_type_alias_summary
@@ -402,6 +415,13 @@ async def do_declare_associations_boundary(
             "declare_associations",
             key,
         )
+    # bug-1017: entities and relations are keyed on these three, as memories are.
+    # Only a declaration writes them; a retract deletes the caller's own rows, so
+    # a call that declares nothing is not refused.
+    if associations:
+        too_long = _key_field_too_long(agent_id=agent_id, channel=channel, project_id=resolved)
+        if too_long:
+            return _declare_refused(too_long)
     result: dict = {"ok": True, "result": "declared"}
     # An omitted object argument arrives as {} through MCP (see do_store_boundary);
     # an empty one declares and retracts nothing, so it is treated as absent.
@@ -660,6 +680,8 @@ async def do_recall_boundary(
         # refusal carries the empty collection rather than making one path KeyError.
         return {**_oc_reject(error), "messages": []}
     query_vec: list = []
+    record = _records_recall(session_key)
+    started = time.perf_counter()
     result = await do_recall(
         agent_id,
         query,
@@ -675,17 +697,36 @@ async def do_recall_boundary(
         # query vector this call hands back.
         excerpt_chars=0 if full_content else config.RECALL_EXCERPT_CHARS,
         **({"query_vec_out": query_vec} if full_content else {}),
-        **({"trace": True} if trace else {}),
+        # The recall log keeps the trace of a call that did not ask for one; it is taken
+        # out of the response below, so the caller receives exactly what it asked for.
+        **({"trace": True} if trace or record else {}),
         **({"time_cue": time_cue} if time_cue is not None else {}),
         # The propagation seat is measured on this tool only (cpersona/propagation.py);
         # passed only when on, so a recall with it off is called exactly as before.
         **({"propagation_seat": True} if config.RECALL_PROPAGATION_SEAT else {}),
     )
+    if record and "trace" in result:
+        recall_log.write(
+            tool="recall", agent_id=agent_id, project_id=pid, channel=channel, deep=deep, query=query,
+            args={"limit": limit, "full_content": full_content, "source_id": source_id,
+                  **({"time_cue": time_cue} if time_cue is not None else {})},
+            returned=[m.get("ref") for m in result.get("messages") or [] if isinstance(m, dict)],
+            ms=(time.perf_counter() - started) * 1000,
+            trace=result["trace"] if trace else result.pop("trace"),
+        )
     if full_content:
         result = await _full_content_with_budget(agent_id, query, result, query_vec)
     else:
         result = _apply_preview(result)
     return _oc_annotate(result, project_id, pid, warning)
+
+
+def _records_recall(session_key: str) -> bool:
+    """Whether this call goes to the recall log: on, and the session has not paused
+    persistence (a paused session writes nothing, the log included)."""
+    if not recall_log.enabled():
+        return False
+    return not session.is_paused_for(session.resolve_session_key(session_key)[0])
 
 
 async def do_reconstruct_boundary(
@@ -703,7 +744,7 @@ async def do_reconstruct_boundary(
     trace: bool = False,
     budget: int | None = None,
     time_cue: dict | None = None,
-    lite: bool = False,
+    lite: bool | None = None,
     mode: str | None = None,
 ) -> dict:
     pid, warning, error = operating_context.check_project_id(project_id, agent_id, write=False)
@@ -712,6 +753,17 @@ async def do_reconstruct_boundary(
         # every reconstruct response, so a refusal carries the empty collection
         # rather than making one path KeyError.
         return {**_oc_reject(error), "items": [], "returned_count": 0}
+    # 2.7: a call that names no answer size is answered as "lite". An agent seldom
+    # names one, so the size it receives is the one given here; with lite in this
+    # place an agent answered as many questions of a registered test. The response
+    # without a cap has a name of its own, "full", and the older flag keeps its two
+    # meanings: true is "lite", false is "full".
+    if mode is None and lite is None:
+        mode = MODE_LITE
+    lite = bool(lite)
+    record = _records_recall(session_key)
+    sink: dict | None = {} if record and not trace else None
+    started = time.perf_counter()
     result = await do_reconstruct(
         agent_id,
         query,
@@ -733,7 +785,19 @@ async def do_reconstruct_boundary(
         # used_tokens count them too.
         envelope={**_oc_annotate({}, project_id, pid, warning), **acl.response_echo()},
         **({"time_cue": time_cue} if time_cue else {}),
+        **({"trace_sink": sink} if sink is not None else {}),
     )
+    traced = result.get("trace") if trace else (sink or {}).get("trace")
+    if record and traced is not None:
+        recall_log.write(
+            tool="reconstruct", agent_id=agent_id, project_id=pid, channel=channel, deep=deep, query=query,
+            args={"count": count, "top_k": top_k, "max_hops": max_hops, "max_evidence": max_evidence,
+                  "budget": budget, "lite": lite, "mode": mode, "source_id": source_id,
+                  **({"time_cue": time_cue} if time_cue else {})},
+            returned=[i.get("head_ref") for i in result.get("items") or [] if isinstance(i, dict)],
+            ms=(time.perf_counter() - started) * 1000,
+            trace=traced,
+        )
     # bug-485: no preview cut here. Heads are already cut where they are quoted --
     # to the preview tier with filling off, to RECONSTRUCT_QUOTE_CHARS with it on --
     # so a cut at this boundary could never fire.
@@ -786,9 +850,15 @@ async def do_recall_with_context_boundary(
 # outcome follows check_project_id: a warning, none under enforce='off', and a
 # refusal only for a write under enforce='reject' (a bad read filter loses
 # nothing, a bad write pollutes a bucket).
+#
+# bug-186: with no operating context (the default, or an unparsable sidecar)
+# the sentinel is not resolved, and a caller that trusted it files writes under
+# a literal '@auto' bucket. The second sentence is that warning; the first is
+# all the rest a caller acts on, since a response names its own
+# operating_context_warning when there is one.
 _AUTO_PROJECT_ID_CLAUSE = (
-    "v2.5.1: pass '@auto' to resolve this agent's default from the server's operating context, echoed as resolved_project_id. An unmapped agent gets '' with operating_context_warning; enforce='off' omits the warning, and enforce='reject' refuses a write. "
-    "bug-186: resolution requires a configured operating context. With none (the default, or an unparsable sidecar) '@auto' is NOT resolved: it is stored and filtered as a literal project_id, resolved_project_id echoes '@auto', and no warning is raised. Check resolved_project_id before relying on it."
+    "'@auto' takes this agent's default from the server's operating context and echoes it as resolved_project_id. "
+    "With no operating context configured it is NOT resolved: it is stored and filtered as the literal '@auto', so check resolved_project_id before relying on it."
 )
 
 # MCP Tool Registry
@@ -821,8 +891,8 @@ SERVER_INSTRUCTIONS = (
     "reconstruct when a session starts and whenever a question depends on something "
     "from before this conversation; use store when something should outlive this "
     "conversation, and archive_episode when the session ends. get_contents reads a "
-    "quoted record further. The maintenance tools (check_health, list_memories, "
-    "list_episodes) are for when the user asks about the store itself."
+    "quoted record further. check_health, list_memories and list_episodes answer "
+    "questions about the store itself, through read_ops where the list omits them."
 )
 
 
@@ -1077,6 +1147,11 @@ async def do_get_operating_context(section: str = "") -> dict:
             reason = f"sidecar unusable: {state['parse_error']}"
         else:
             reason = f"no sidecar file at {state['path']}"
+        # bug-1011: where the sidecar lives is the operator's view. A caller without
+        # read on every agent gets its file name only, the copy of the path in an OS
+        # error included, as a check_health scoped to one agent does.
+        if not acl.caller_holds_every_agent(acl.PERM_READ):
+            reason = checks_module.without_host_path(reason, state["path"])
         return {"ok": False, "enabled": False, "error": f"operating context is dormant — {reason}"}
     if section:
         body = context.doctrine.get(section)
@@ -1122,26 +1197,21 @@ registry.auto_tool(
 
 registry.auto_tool(
     "store",
-    "Store a memory for future recall: put the text in content. agent_id may be omitted on "
-    "a connection that can write to exactly one agent (the agent used is echoed as "
-    "resolved_agent_id), and source defaults to that agent. lock:true also locks the "
-    "memory, as lock_memory does, and the response says locked:true|false. "
+    # This text is loaded with every session, so it says each thing once: what an
+    # argument takes is in that argument's description, and here is what the
+    # response means. Fields that explain themselves when they appear (embedded,
+    # nodes) are not introduced.
+    "Store a memory for later recall: put the text in content. "
     # b1-1 (2.5.2b1, CONTRACT BREAK): `result` replaces the old `skipped` flag.
     "Every response carries result, the one field to branch on: "
-    "'stored' (a new row: id, and embedded, whether a vector was kept; truncated:true when "
-    "content was shortened to the length cap; nodes:{status:'queued'} when the text runs "
-    "past the embedding window and its overflow-tree nodes were queued), "
-    "'skipped' (nothing written and nothing wrong: a duplicate id, or content already stored "
-    "under the same source id, echoes the existing row's id, except reason='duplicate "
-    "(unique index)', a concurrent-write race, "
-    "which has none), or "
+    "'stored' (a new row, with its id; truncated:true when the text was cut to the "
+    "length cap), 'skipped' (nothing written and nothing wrong: a duplicate id, or "
+    "content already stored under the same source id), or "
     "'rejected' (ok:false, nothing written; reason is human-readable, not a stable token). "
     # bug-141: the no-persist branch has its own shape — document it so
     # consumers branch on `persisted`, not on key presence.
-    "Under pause_persistence the write is skipped and the response carries persisted:false "
-    "(id:'no-persist'), which tells a paused write from a duplicate. "
-    "The older message={content, id, source, timestamp, metadata} form still works; use "
-    "it or the top level, not both.",
+    "While pause_persistence is in force nothing is written and the response carries "
+    "persisted:false, which tells a paused write from a duplicate.",
     {
         "type": "object",
         "properties": {
@@ -1154,7 +1224,7 @@ registry.auto_tool(
             },
             "agent_id": {
                 "type": "string",
-                "description": "Agent identifier. May be omitted when this connection can write to exactly one agent.",
+                "description": "Agent identifier. May be omitted when this connection can write to exactly one agent; the response names the one used as resolved_agent_id.",
             },
             "id": {
                 "type": "string",
@@ -1206,7 +1276,7 @@ registry.auto_tool(
             },
             "lock": {
                 "type": "boolean",
-                "description": "Also lock the memory against edits and deletion. Default false.",
+                "description": "Also lock the memory against edits and deletion, as lock_memory does; the response says locked. Default false.",
                 "default": False,
             },
             "message": {
@@ -1214,7 +1284,7 @@ registry.auto_tool(
                 # the top-level ones above. source keeps the shapes the write seam
                 # folds (bug-233 / bug-398: a bare 'user' / 'assistant' word, null).
                 "type": "object",
-                "description": "The older form of content, id, source, timestamp and metadata.",
+                "description": "The older form of content, id, source, timestamp and metadata. Use it or those, not both.",
                 "properties": {
                     "content": {"type": "string"},
                     "id": {"type": "string", "maxLength": config.MAX_KEY_FIELD_LENGTH},
@@ -1237,10 +1307,8 @@ registry.auto_tool(
                 "type": "string",
                 "maxLength": config.MAX_KEY_FIELD_LENGTH,
                 "description": (
-                    "Isolation bucket; omit or '' for the global pool (a recall in 'X' reads "
-                    "'X' and the global pool). '@auto' resolves this agent's default from the "
-                    "operating context, echoed as resolved_project_id; with no operating "
-                    "context configured it is stored as the literal '@auto'."
+                    "Isolation bucket; omit or '' for the global pool (a read in 'X' returns "
+                    "'X' and the global pool). " + _AUTO_PROJECT_ID_CLAUSE
                 ),
             },
             "session_key": _SESSION_KEY_PROPERTY_SHORT,
@@ -1409,10 +1477,9 @@ registry.auto_tool(
     "quality gate and the below-gate lexical matches were returned: treat them as "
     "low-confidence. That rescue runs only with CPERSONA_CONFIDENCE_ENABLED=true and "
     "CPERSONA_CONFIDENCE_ORDERING=legacy; otherwise an all-below-gate recall is empty. "
-    "`suggestion` (absent otherwise, at most once per session) is something only the "
-    "user can decide: that this scope has outgrown the scan window with no coarse index "
-    "for a time cue to search the rest. Relay its message, and run its fix only if the "
-    "user agrees. "
+    "`suggestion` (absent otherwise) is something only the user can decide, such as "
+    "building the coarse index a time cue needs once this scope has outgrown the scan "
+    "window. Relay its message, and run the fix it names, if any, only if the user agrees. "
     "Content is a preview of the record's start by default. A row the preview cut also "
     # Rendered from the configuration, which is what bounds the served excerpt.
     "carries `excerpt`, the part of the record that matched the query (at most "
@@ -1447,7 +1514,7 @@ registry.auto_tool(
             },
             "deep": {
                 "type": "boolean",
-                "description": "Deep recall — halves the quality gate (and the calibrated fused gate), so weaker matches are admitted. It also disables time and completion decay, which are inert unless CPERSONA_CONFIDENCE_ENABLED=true, and it does NOT widen the scan window (CPERSONA_MAX_MEMORIES) — deep is about how weak a match may be, not how far back the search reaches.",
+                "description": "Deep recall — halves the quality gate (and the calibrated fused gate), so weaker matches are admitted. It also disables time and completion decay, which are inert unless CPERSONA_CONFIDENCE_ENABLED=true, and the age weight (CPERSONA_PRIOR_AGE_RATE, off by default), and it does NOT widen the scan window (CPERSONA_MAX_MEMORIES) — deep is about how weak a match may be, not how far back the search reaches.",
                 "default": False,
             },
             "channel": {
@@ -1713,37 +1780,29 @@ registry.auto_tool(
 
 registry.auto_tool(
     "get_contents",
-    "Fetch full, untrimmed content for recall preview refs. Use after a preview-tier "
-    "recall to expand only the rows that matter instead of opting the whole recall "
-    "out with full_content=true. Bounded twice: at most 20 refs per call, and a "
-    "40,000-character budget across the batch (2.5.4a2) that does not move when "
-    "CPERSONA_MAX_CONTENT_LENGTH does. Rows are never cut to fit — when the budget "
-    "is spent the remaining refs come back in `deferred` (absent otherwise) "
-    "alongside `budget_chars`; re-fetch them in a second call. A single row larger "
-    "than the budget is still returned in full, because this tool is the only path "
-    "back to a row's complete text. "
-    "RANGES: a ref may instead be an object that names part of its record -- "
-    "{ref, node: i} or {ref, node: [first, last]} (inclusive) for overflow-tree nodes, "
-    "e.g. the `node.index` of a reconstruct quote and its neighbours, or {ref, span: "
-    "[start, end]} for characters. Offsets are in the stored text (a memory's content, "
-    "an episode's summary without the '[Episode] ' label). The item then carries that "
-    "slice as `content` and `range` = {span, content_len, and node + of when nodes "
-    "were named, or block + of when blocks were}; a span end past the text is clamped and "
-    "`range.span` says what was served. A ref may also carry `revision`, the digest a "
-    "reconstruct quote's `expand` hands out for the text its offsets were measured in: "
-    "a record rewritten since refuses rather than serving different characters under the "
-    "same numbers. A range that cannot be served exactly is never widened to the whole "
-    "row: it comes back in `unresolved` (absent otherwise) as {ref, reason}, reason one of "
-    "invalid_range, no_current_nodes (the record has no complete node set -- short "
-    "records have none, and a new long one gets them shortly after store), "
-    "node_out_of_range, span_out_of_range, no_current_blocks, block_out_of_range, "
-    "stale_revision. Only the slice counts against the budget.",
+    # What a caller needs to form a ref and to read what comes back. The reasons an
+    # exact range can be refused are named by the response; the two given here are
+    # the ones a caller can do something about.
+    "Read stored records in full, or the part of one that a range names. A ref is "
+    "'mem:<id>' / 'ep:<id>' as reconstruct and recall return them, an item's `expand` "
+    "passed as it is, or a range object: {ref, node: i} or {ref, node: [first, last]} "
+    "(inclusive; `block` likewise) for the numbered pieces of a long record, e.g. a "
+    "reconstruct quote's index and its neighbours, or {ref, span: [start, end]} for "
+    "characters of the stored text (an episode's summary without its '[Episode] ' "
+    "label). A range's item carries the slice as `content`, and `range` says what was "
+    "served. A range that cannot be served exactly is never widened to the whole "
+    "record: it comes back in `unresolved` as {ref, reason}, e.g. no_current_nodes (a "
+    "short record has no nodes, and a new long one gets them shortly after store) or "
+    "stale_revision (the record was rewritten since the `revision` its `expand` "
+    "carried). The batch shares a 40,000-character budget: records are never cut to "
+    "fit, refs past it come back in `deferred` for a second call, and one record "
+    "larger than the budget is still returned whole.",
     {
         "type": "object",
         "properties": {
             "agent_id": {
                 "type": "string",
-                "description": "Agent identifier (ownership check — another agent's refs come back in `missing`)",
+                "description": "Agent identifier; another agent's refs come back in `missing`",
             },
             "refs": {
                 "type": "array",
@@ -1790,10 +1849,8 @@ registry.auto_tool(
                 },
                 "maxItems": 20,
                 "description": (
-                    "Refs from recall messages ('mem:<id>' / 'ep:<id>'), or range objects such as "
-                    "{'ref': 'mem:<id>', 'node': [2, 3]} / {'ref': 'ep:<id>', 'span': [0, 800]} / "
-                    "{'ref': 'mem:<id>', 'block': 4, 'revision': '<from an expand>'} (max 20 per call). "
-                    "At most one of node / span / block"
+                    "Refs, `expand` objects or range objects, at most 20 per call; a range "
+                    "object names at most one of node / span / block"
                 ),
             },
         },
@@ -1806,29 +1863,23 @@ registry.auto_tool(
 
 registry.auto_tool(
     "reconstruct",
-    # Claude Code shows a tool description only up to 2,048 characters, so this keeps
-    # what a caller acts on, most important first, and the contract lives in
-    # docs/RELIABLE_RECALL_2_6.md section 7. The text this replaced ran to 9,189
-    # characters, and nothing after its first 2,048 reached an agent.
-    "The recommended way to answer a question from memory. Returns up to `count` "
-    "ITEMS (10 by default): units of memory, each quoting verbatim its most relevant "
-    "record. `content` is the parts of that record that matched the query; pass "
-    "`head_ref`, or an item's `expand` as it is, to get_contents to read more. No model "
-    "is called and nothing is summarised; stored rows are never modified. "
+    # Claude Code shows a tool description only up to 2,048 characters, and this text
+    # is loaded with every session, so it keeps what a caller acts on, most important
+    # first, and says each thing once: an argument's own rules are in that argument's
+    # description. The contract lives in docs/RELIABLE_RECALL_2_6.md section 7.
+    "The way to answer a question from memory. Returns up to `count` ITEMS (10 by "
+    "default): units of memory, each quoting verbatim its most relevant record. "
+    "`content` is the parts of that record that matched the query. No model is called "
+    "and nothing is summarised. "
     "COUNT IS A CEILING, not a fill target or a search depth: fewer items is a normal "
-    "result and carries `shortfall_reason`, and nothing is padded. `reserved_count` "
-    "held items (block, cue, far, mode seats) may trail the window. Breadth is set apart "
-    "from count: raise `top_k` when items are missing evidence; `max_hops` and "
-    "`max_evidence` bound the declared-relation walk and the rows kept per item. "
-    "BUDGET bounds the characters of quoted text (`content` plus `excerpts`), where "
-    "count bounds items: excerpts are omitted before items, and raising the budget "
-    "never removes an item or an excerpt. Omit it for the server default. "
-    "`mode` (lite / pro) caps the tokens returned (see it). "
+    "result and carries `shortfall_reason`, and a few reserved items (`reserved_count`) "
+    "may follow the window. When items are missing evidence raise `top_k`, not `count`. "
     # A quote carries `node` or `block` by how its record is split (reconstruct._quote);
     # a filled head quote carries neither, and its `expand` is the next read.
-    "READ FURTHER IN STEPS, smallest first: an item's `expand`, then the neighbours "
+    "READ FURTHER IN STEPS with get_contents, smallest first: an item's `expand` as it "
+    "is, then the neighbours "
     "of a quote's `node` or `block` index ({ref, node: [i-1, i+1]}, or block), and "
-    "the bare ref, the whole record, last. "
+    "the bare `head_ref`, the whole record, last. "
     "ITEM: `claims` lists the retained rows newest first (`ref`, `as_of`, `why`, `hops`, "
     "`roles`); `excerpts` quote the other claims. `roles[].role` names what the "
     "REFERENCED row is to this claim (supports / supersedes / corrects / qualifies / "
@@ -1836,10 +1887,8 @@ registry.auto_tool(
     "appears only when two rows cannot be ordered. "
     "A response adds fields only when the server did something other than asked "
     "(count_policy, budget_policy, `bounds`, gate_fallback); their absence does not "
-    "say the items suffice or that the whole store was searched. `trace=true` returns "
-    "the full audit. Declared associations widen the lexical search and add walked "
-    "evidence inside items, never items. Full contract: docs/RELIABLE_RECALL_2_6.md "
-    "section 7.",
+    "say the items suffice or that the whole store was searched. Full contract: "
+    "docs/RELIABLE_RECALL_2_6.md section 7.",
     {
         "type": "object",
         "properties": {
@@ -1849,12 +1898,8 @@ registry.auto_tool(
                 "type": "integer",
                 "minimum": 0,
                 "description": (
-                    "Ceiling on recall items returned -- not a fill target, not a search depth. "
-                    "Declare per call; omit to take the server default (10 unless configured). "
-                    "An operator-forced value overrides both. Requesting 5 with only 2 valid "
-                    "items returns 2; neither setting requires filling the window. "
-                    "Clamped to the server maximum, and the clamp is reported in count_policy "
-                    "rather than applied silently."
+                    "Ceiling on the items returned. Omit to take the server default (10 "
+                    "unless configured)."
                 ),
             },
             "top_k": {
@@ -1862,9 +1907,8 @@ registry.auto_tool(
                 "minimum": 1,
                 "maximum": 100,
                 "description": (
-                    "Candidate depth: how many rows the retrieval hands to bundling. This is the "
-                    "breadth knob; it is independent of `count` and is what to raise when items "
-                    "are missing evidence."
+                    "Candidate depth: how many rows the retrieval hands to bundling, "
+                    "independently of `count`."
                 ),
             },
             "max_hops": {
@@ -1873,10 +1917,8 @@ registry.auto_tool(
                 "maximum": associations_module.TRAVERSE_MAX_HOPS,
                 "description": (
                     "Relation hops the walk may follow from an item's candidates through declared "
-                    "entity -> entity relations. 0, or any mode, adds no walked evidence. A relation left "
-                    "unfollowed at the bound is named in bounds.omitted. At most "
-                    f"{associations_module.TRAVERSE_MAX_HOPS}, as for traverse: a larger value is "
-                    "lowered to it, and bounds.max_hops then states the value applied."
+                    "entity -> entity relations, at most "
+                    f"{associations_module.TRAVERSE_MAX_HOPS}. Followed only under mode \"full\"; 0 adds no walked evidence."
                 ),
             },
             "max_evidence": {
@@ -1884,43 +1926,40 @@ registry.auto_tool(
                 "minimum": 1,
                 "maximum": associations_module.TRAVERSE_MAX_LIMIT,
                 "description": (
-                    "Maximum retained rows per item, bounding its claims and role targets. A cut "
-                    "is named in bounds.omitted and counted in the item's claims_omitted. At most "
-                    f"{associations_module.TRAVERSE_MAX_LIMIT}, as traverse's limit: a larger value "
-                    "is lowered to it, and bounds.max_evidence then states the value applied."
+                    "Maximum retained rows per item, at most "
+                    f"{associations_module.TRAVERSE_MAX_LIMIT}. A cut is counted in the item's "
+                    "claims_omitted."
                 ),
             },
             "deep": {
                 "type": "boolean",
-                "description": "Deep recall for the candidate stage -- same semantics as in `recall`.",
+                "description": "Admit weaker matches to the candidates. It does not reach further back in time.",
             },
             "channel": {"type": "string", "description": "Memory channel filter"},
             "project_id": {
                 "type": "string",
                 "description": (
-                    "γ filter -- same semantics as in `recall`, including the '@auto' "
-                    "sentinel, which resolves this agent's default from the server's "
-                    "operating context and echoes the resolution as resolved_project_id. "
-                    "With no configured operating context the sentinel is NOT resolved: "
-                    "it is filtered as the literal project_id '@auto'. Read "
-                    "resolved_project_id before relying on the resolution."
+                    "Omit to read every project; '' reads the global pool only; 'X' reads "
+                    "'X' and the global pool. " + _AUTO_PROJECT_ID_CLAUSE
                 ),
             },
             "source_id": {
                 "type": "string",
-                "description": "Per-user source filter -- same semantics as in `recall`.",
+                "description": (
+                    "Keep only records whose source id is this value, or begins with it when "
+                    "it ends in a character that is not a letter or digit (e.g. 'discord:'). "
+                    "Episodes carry no source and are left out when this is set, unless "
+                    "channel is set too."
+                ),
             },
-            "trace": {"type": "boolean", "description": "Include candidate refs and cluster membership for local diagnosis, and the trace of the recall it made as trace.recall; no full text is added."},
+            "trace": {"type": "boolean", "description": "Add the audit for diagnosis: candidate refs, cluster membership and the candidate search's own trace. No text is added."},
             "budget": {
                 "type": "integer",
                 "minimum": 1,
                 "description": (
-                    "Payload budget: characters of quoted text (item `content` plus `excerpts`) "
-                    "the response may carry. Bounds depth, where `count` bounds breadth, and "
-                    "breadth wins: excerpts are omitted before any item is. Omit for the server "
-                    "default, which is never less than one quote per item of the window; "
-                    "an operator-forced value overrides both; clamped to the server "
-                    "maximum and raised to one head quote, and budget_policy says which."
+                    "Characters of quoted text (item `content` plus `excerpts`) the response "
+                    "may carry. Excerpts are omitted before any item is, so a small budget "
+                    "shortens items and never removes one. Omit for the server default."
                 ),
             },
             "session_key": {
@@ -1934,31 +1973,33 @@ registry.auto_tool(
             "time_cue": {
                 "type": "object",
                 "description": (
-                    "2.6: when the answer was stored, as far as you remember — the same object "
-                    "recall takes (see recall's time_cue), applied to the candidate recall this "
-                    "reconstruction reads. The response carries time_cue when one was applied."
+                    "When the answer was stored, only if the request itself says when (a date, "
+                    "a month, \"last week\"): {after and/or before: 'YYYY-MM-DD' or an ISO-8601 "
+                    "timestamp, or ago: {unit: 'days' | 'weeks' | 'months', value: N} or "
+                    "'long_ago'; confidence: 'sure' | 'likely' | 'vague'}. Rows stored in that "
+                    "period move up; none is removed. Never fill it with today's date or a "
+                    "guess: a period that starts within the last 24 hours is ignored."
                 ),
             },
             "mode": {
                 "type": "string",
-                "enum": ["lite", "pro"],
+                "enum": ["lite", "pro", "full"],
                 "description": (
-                    "A named answer size whose returned JSON is at most `cap` cl100k_base tokens, "
-                    "counted as sent (`used_tokens`). \"lite\" (cap 3,000) is for a "
-                    "question one or two records can answer: up to 2,800 characters unless `budget` "
-                    "is given, short records whole first, then the best-ranked passages of longer "
-                    "ones. \"pro\" (cap 5,000) reads 15 items by default and quotes as much as the "
-                    "cap holds. Both leave out `ranges`, `bounds` and the budget fields; an item whose "
-                    "only claim is its head carries that claim's `as_of` instead of `claims`. A larger "
-                    "cap never removes an item or an excerpt. Omit it for the default response, "
-                    "which has no cap. `trace=true` returns every field and is not held to the cap."
+                    "A named answer size. \"lite\" and \"pro\" return JSON of at most `cap` "
+                    "cl100k_base tokens, a notice for the user aside. "
+                    "\"lite\" (cap 3,000) is for a question one or two records can answer: "
+                    "up to 2,800 characters unless `budget` is given. "
+                    "\"pro\" (cap 5,000) reads 15 items by default and quotes as much as the "
+                    "cap holds. Both leave out `ranges`, `bounds` and the budget fields. "
+                    "\"full\" has no cap, keeps those fields and follows declared relations. "
+                    "Omit it for \"lite\"."
                 ),
             },
             "lite": {
                 "type": "boolean",
                 "description": (
-                    "The same as `mode: \"lite\"`, which is the name to use; kept so that older "
-                    "callers keep working. Not together with `mode`. Default false."
+                    "The older spelling: true is `mode: \"lite\"`, false is `mode: \"full\"`. "
+                    "Not together with `mode`."
                 ),
             },
         },
@@ -1980,7 +2021,9 @@ registry.auto_tool(
         ("trace", bool, False),
         ("budget", int, None),
         ("time_cue", dict, None),
-        ("lite", bool, False),
+        # None, not False: a call that passes no `lite` is told apart from one that
+        # passes false, which asks for the response without a cap.
+        ("lite", bool, None),
         ("mode", str, None),
     ],
     annotations=ToolAnnotations(readOnlyHint=True),
@@ -2034,25 +2077,24 @@ registry.auto_tool(
 
 registry.auto_tool(
     "archive_episode",
-    "Archive a conversation episode with pre-computed summary, keywords, and resolved status. "
-    "All LLM processing is performed by the caller. A summary that runs past the embedding "
-    "window adds nodes:{status:'queued'} to the response, as on store.",
+    "Archive a conversation as an episode. You write the summary and the keywords: the "
+    "server calls no model.",
     {
         "type": "object",
         "properties": {
             "agent_id": {"type": "string", "description": "Agent identifier"},
             "history": {
                 "type": "array",
-                "description": "Original conversation messages (used for start/end timestamp extraction; the episode embedding is computed from summary)",
+                "description": "The conversation's messages; only their timestamps are read, for the episode's start and end",
                 "items": {"type": "object"},
             },
             "summary": {
                 "type": "string",
-                "description": "Episode summary (pre-computed by caller)",
+                "description": "Episode summary, the text later searches read",
             },
             "keywords": {
                 "type": "string",
-                "description": "Space-separated keywords (pre-computed by caller)",
+                "description": "Space-separated keywords",
             },
             "resolved": {
                 "type": "boolean",
@@ -2061,15 +2103,14 @@ registry.auto_tool(
             "project_id": {
                 "type": "string",
                 "maxLength": config.MAX_KEY_FIELD_LENGTH,
-                "description": "v2.4.17 isolation axis. Omit or pass '' for the global pool. " + _AUTO_PROJECT_ID_CLAUSE,
+                "description": "Isolation bucket; omit or '' for the global pool. " + _AUTO_PROJECT_ID_CLAUSE,
             },
             "channel": {
                 "type": "string",
                 "maxLength": config.MAX_KEY_FIELD_LENGTH,
                 "description": (
-                    "v2.4.22 conversation-channel tag (e.g. a Discord channel id). "
-                    "Default '' (= unscoped). Channel-scoped recall returns episodes "
-                    "whose channel matches; this powers the per-channel episodic loop."
+                    "Conversation-channel tag (e.g. a Discord channel id). Default '' "
+                    "(= unscoped). A channel-scoped search returns episodes whose channel matches."
                 ),
             },
             "session_key": _SESSION_KEY_PROPERTY_SHORT,
@@ -2339,11 +2380,11 @@ registry.auto_tool(
 
 registry.auto_tool(
     "delete_memory",
-    "Delete a single memory by ID. Ownership is enforced when agent_id is provided.",
+    "Delete a single memory by ID. Refused when the memory is locked.",
     {
         "type": "object",
         "properties": {
-            "agent_id": {"type": "string", "description": "Agent ID for ownership verification (injected by kernel)"},
+            "agent_id": {"type": "string", "description": "Agent ID; when given, the memory must belong to it"},
             "memory_id": {"type": "integer", "description": "Memory ID to delete"},
             "session_key": _SESSION_KEY_PROPERTY_SHORT,
         },
@@ -2373,20 +2414,19 @@ registry.auto_tool(
 
 registry.auto_tool(
     "update_memory",
-    "Update memory content by ID. Rejects if memory is locked. Ownership enforced when "
+    "Replace a memory's content by ID. Refused when the memory is locked. "
     # bug-156 (C12): the edit path now applies the write path's content policy, so
     # state it here — the two seams used to disagree silently.
-    "agent_id provided. The new content passes through the same sanitizer as store: "
+    "The new content passes through the same sanitizer as store: "
     "it is capped at the content length limit (the response carries truncated:true "
     "when the cap bit) and [Memory from ...] annotations are stripped, so content "
     "consisting only of those is refused rather than written as an empty row. A new "
     "text that another memory in the same agent, project and channel already holds is "
-    "refused with ok:false naming that memory, since one copy is kept per bucket. A new "
-    "text that runs past the embedding window gets nodes:{status:'queued'}, as on store.",
+    "refused with ok:false naming that memory, since one copy is kept per bucket.",
     {
         "type": "object",
         "properties": {
-            "agent_id": {"type": "string", "description": "Agent ID for ownership verification"},
+            "agent_id": {"type": "string", "description": "Agent ID; when given, the memory must belong to it"},
             "memory_id": {"type": "integer", "description": "Memory ID to update"},
             "content": {"type": "string", "description": "New content for the memory"},
             "session_key": _SESSION_KEY_PROPERTY_SHORT,
@@ -2517,6 +2557,9 @@ registry.auto_tool(
     "merge_memories",
     "Merge memories, episodes, profiles and declared associations from one agent into another. "
     "Atomic one-shot equivalent of export→import without intermediate files. "
+    "Every other write waits behind the one transaction, so a source agent of more than "
+    f"{MERGE_MAX_SOURCE_ROWS:,} rows is refused before anything is copied; move a larger agent "
+    "with export_memories and import_memories. "
     "Strategy 'skip' deduplicates by msg_id (memories) and summary (episodes).",
     {
         "type": "object",
@@ -2635,7 +2678,11 @@ registry.auto_tool(
     },
     do_check_health,
     [("agent_id", str, ""), ("fix", bool, False), ("checks", list, []), ("session_key", str, "")],
-    annotations=ToolAnnotations(readOnlyHint=False),
+    # fix=true deletes rows (duplicate_content, empty_content) and rewrites others.
+    # The hint is written out, not left to the protocol's default: a host that
+    # reads a missing destructiveHint as "not destructive" would run those
+    # repairs without asking.
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
 )
 
 registry.auto_tool(
@@ -2751,7 +2798,9 @@ registry.auto_tool(
     },
     do_deep_check,
     [("agent_id", str), ("fix", bool, False), ("checks", list, []), ("session_key", str, "")],
-    annotations=ToolAnnotations(readOnlyHint=False),
+    # fix=true deletes every unlocked row the short_content check reports. The
+    # hint states that worst case, so no host reads its absence as safe.
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
 )
 
 registry.auto_tool(
@@ -2760,8 +2809,8 @@ registry.auto_tool(
     "flip prep). Memories the kernel filed under the bridge type ('discord') are "
     "rewritten to the concrete channel recovered from the stored session_id "
     "('{channel_id}:{user_id}:{chunk}' | '{channel_id}:shared' → channel_id), so "
-    "per-channel recall can match them. Non-destructive (only the channel column "
-    "changes) and idempotent (re-running is a no-op once moved). dry_run=true "
+    "per-channel recall can match them. Deletes nothing (only the channel column "
+    "changes) and is idempotent (re-running is a no-op once moved). dry_run=true "
     "(default) reports the recoverable count, the channels that would be recovered, "
     "and an unrecoverable bucket (channel='discord' rows with no snowflake "
     "session_id) without mutating. globalize_unrecoverable=true moves the "
@@ -2795,7 +2844,12 @@ registry.auto_tool(
         ("globalize_unrecoverable", bool, False),
         ("session_key", str, ""),
     ],
-    annotations=ToolAnnotations(readOnlyHint=False),
+    # dry_run=false rewrites the channel of every matching row in one call, and
+    # globalize_unrecoverable=true widens which channel-scoped recalls match the
+    # rows it moves. It deletes nothing, but the rewrite is not additive, and
+    # that is what the hint asks; written out so that no host reads its absence
+    # as safe.
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
 )
 
 registry.auto_tool(
@@ -2854,7 +2908,9 @@ registry.auto_tool(
     # the worst case the tool can be called with, not the common one, so a host
     # gating on the hint cannot be walked past by an argument (the bug-054
     # annotation-truthfulness class).
-    annotations=ToolAnnotations(readOnlyHint=False),
+    # destructiveHint is written out so that a host reading its absence as
+    # "not destructive" still asks before apply=true.
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
 )
 
 
@@ -2908,13 +2964,15 @@ _ORGANIZE_FOLDERS_DESCRIPTION = (
     "a record is in at most one folder, so filing it again moves it), unfile (ref), "
     "delete (path; empty folders only). Names compare case- and width-insensitively. "
     "A refused operation is listed in `dropped` with its reason, and a missing folder "
-    "names the folders that exist at that level. Filing changes no search result, and "
+    "names the folders that exist at that level (the first {existing} by name; "
+    "existing_omitted counts the rest). Filing changes no search result, and "
     "the records themselves are not written, so a locked record can be filed."
 )
 _STORE_FOLDER_DESCRIPTION = (
     " With `folder`, the stored memory is also filed into that declared folder "
     "(organize_folders creates folders); a folder that does not exist leaves it stored "
-    "but unfiled, and the response's `folder` names the folders that exist."
+    "but unfiled, and the response's `folder` names the folders that exist (the first "
+    "{existing} by name; existing_omitted counts the rest)."
 )
 _INCLUDE_FOLDERS_PROPERTY = {
     "type": "boolean",
@@ -2970,6 +3028,10 @@ async def do_organize_folders_boundary(
     key, _declared = resolve_session_key(session_key)
     if session.is_paused_for(key):
         return session.make_skipped_response({"ok": True, "applied": [], "dropped": []}, "organize_folders", key)
+    # bug-1017: folders are keyed on agent_id, so it takes store's bound.
+    too_long = _key_field_too_long(agent_id=agent_id)
+    if too_long:
+        return {**error_response(too_long), "applied": [], "dropped": []}
     result = {"ok": True, **await folders_module.organize(agent_id, operations, project_id=resolved)}
     return _oc_annotate(result, project_id, resolved, warning)
 
@@ -2983,7 +3045,9 @@ SETTING_GATED_TOOLS = {"organize_folders": "CPERSONA_DECLARED_FOLDERS", "open_da
 def _enable_declared_folders(registry) -> None:
     registry.auto_tool(
         "organize_folders",
-        _ORGANIZE_FOLDERS_DESCRIPTION.format(depth=config.FOLDER_MAX_DEPTH),
+        _ORGANIZE_FOLDERS_DESCRIPTION.format(
+            depth=config.FOLDER_MAX_DEPTH, existing=folders_module.MAX_EXISTING
+        ),
         {
             "type": "object",
             "properties": {
@@ -3022,7 +3086,11 @@ def _enable_declared_folders(registry) -> None:
             schema = copy.deepcopy(tool.inputSchema)
             schema["properties"]["folder"] = _STORE_FOLDER_PROPERTY
             registry._tools[index] = tool.model_copy(
-                update={"description": tool.description + _STORE_FOLDER_DESCRIPTION, "inputSchema": schema}
+                update={
+                    "description": tool.description
+                    + _STORE_FOLDER_DESCRIPTION.format(existing=folders_module.MAX_EXISTING),
+                    "inputSchema": schema,
+                }
             )
             break
     for index, tool in enumerate(registry._tools):
@@ -3041,12 +3109,18 @@ def _enable_declared_folders(registry) -> None:
         folder = arguments.pop("folder")
         result = await storing(arguments)
         if result.get("result") == "stored" and isinstance(result.get("id"), int):
-            result["folder"] = await folders_module.file_stored(
-                result.get("resolved_agent_id") or arguments.get("agent_id") or "",
-                result.get("resolved_project_id", arguments.get("project_id", "")),
-                f"mem:{result['id']}",
-                folder,
-            )
+            # bug-834: the memory has committed, so a filing failure is reported in
+            # `folder`, as the other riders report theirs, not raised over the store.
+            try:
+                result["folder"] = await folders_module.file_stored(
+                    result.get("resolved_agent_id") or arguments.get("agent_id") or "",
+                    result.get("resolved_project_id", arguments.get("project_id", "")),
+                    f"mem:{result['id']}",
+                    folder,
+                )
+            except Exception as exc:
+                logger.warning("store: folder rider failed for mem:%s: %r", result["id"], exc)
+                result["folder"] = {"filed": False, "reason": f"filing failed: {exc}"}
         return result
 
     registry._handlers["store"] = store
@@ -3122,13 +3196,16 @@ def _enable_declared_folders(registry) -> None:
             return await listing(arguments)
         if view != "folders":
             return error_response('view must be "folders"', path=arguments.get("path"), children=[])
-        path = arguments.get("path")
-        return await do_list_folder_view(
-            validate_str(arguments, "agent_id"),
-            validate_int(arguments, "limit", 100),
-            [] if path is None else path,
-            validate_str(arguments, "project_id", None),
-        )
+        path = [] if arguments.get("path") is None else arguments["path"]
+        agent_id = validate_str(arguments, "agent_id")
+        project_id = validate_str(arguments, "project_id", None)
+        # bug-835: the folder view passes the same gate as every other listing, so
+        # '@auto' resolves and the warning / resolved_project_id are echoed.
+        resolved, warning, error = operating_context.check_project_id(project_id, agent_id, write=False)
+        if error:
+            return {**_oc_reject(error), "path": path, "children": []}
+        result = await do_list_folder_view(agent_id, validate_int(arguments, "limit", 100), path, resolved)
+        return _oc_annotate(result, project_id, resolved, warning)
 
     registry._handlers["list_memories"] = list_memories
 
@@ -3137,20 +3214,47 @@ if config.DECLARED_FOLDERS:
     _enable_declared_folders(registry)
 
 
+# open_dashboard is deprecated in 2.6.16 and goes in 2.7: the dashboard opens without
+# an agent from `cpersona dashboard` (a fixed port, a cookie sign-in, a desktop
+# shortcut). Both descriptions and both answers say so, so an agent can tell the person.
+_DEPRECATED = (
+    "Deprecated: open_dashboard is removed in CPersona 2.7. The person can open the dashboard "
+    "without an agent by running `cpersona dashboard` (and make a desktop shortcut with "
+    "`cpersona dashboard --install-shortcut`)."
+)
 _OPEN_DASHBOARD_DESCRIPTION = (
+    "Deprecated, removed in CPersona 2.7: the person can run `cpersona dashboard` instead. "
     "Open the read-only dashboard of this memory store and return its address, for "
     "the person to view in a browser: what is stored and when, the logical directory, "
     "each memory in full with how it is split, and the store's health. It runs on "
     "127.0.0.1 behind a per-start token and writes nothing. Give the returned url to "
     "the person; open_browser=true also opens it on this machine."
 )
+# Over HTTP nothing replaces the tool yet, so its notice says so instead of
+# pointing at `cpersona dashboard`, which listens on the person's own machine.
+_REMOTE_DEPRECATED = (
+    "Deprecated: open_dashboard is removed in CPersona 2.7. Over HTTP it is, for now, the "
+    "only way to sign in to the dashboard; a way that does not need it comes before 2.7."
+)
+# bug-977: the link signs a browser in, so neither text has the agent put it in a
+# command's arguments.
 _OPEN_REMOTE_DASHBOARD_DESCRIPTION = (
+    "Deprecated, removed in CPersona 2.7; over HTTP it is, for now, the only way to sign in "
+    "to the dashboard, and a way that does not need it comes before 2.7. "
     "Make a link to the read-only dashboard of this memory store, for the person to "
     "open in a browser: what is stored and when, the logical directory, and each "
     "memory in full with how it is split. It shows only the agents this connection "
-    "can read, writes nothing, and opens once within two minutes; each call makes a "
-    "new link. Give the returned url to the person. open_browser is ignored here."
+    "can read and writes nothing. The link opens once, within ten minutes, and then "
+    "the browser stays signed in for 30 days, so the person can bookmark the page; "
+    "each call makes a new link. Do not pass it to a command such as `open`: other "
+    "accounts on a machine can read a command's arguments. Give it to the person, or "
+    "open it in their browser through a file only they can read that forwards to it. "
+    "open_browser is ignored here."
 )
+
+
+#: How long the dashboard waits for its health report before it gives the check up.
+DASHBOARD_HEALTH_TIMEOUT_SECS = 120
 
 
 def _dashboard_health(loop: asyncio.AbstractEventLoop):
@@ -3158,7 +3262,13 @@ def _dashboard_health(loop: asyncio.AbstractEventLoop):
     loop (the page runs in another thread), cut to what the page shows."""
 
     def report() -> dict:
-        result = asyncio.run_coroutine_threadsafe(do_check_health(), loop).result(timeout=120)
+        running = asyncio.run_coroutine_threadsafe(do_check_health(), loop)
+        try:
+            result = running.result(timeout=DASHBOARD_HEALTH_TIMEOUT_SECS)
+        except BaseException:
+            # A check given up on stops too, rather than run on beside the next one.
+            running.cancel()
+            raise
         return {
             "status": result.get("status"),
             "severity_summary": result.get("severity_summary"),
@@ -3172,19 +3282,21 @@ def _dashboard_health(loop: asyncio.AbstractEventLoop):
 
 
 async def do_open_dashboard(open_browser: bool = False) -> dict:
-    if config.transport() != "stdio":
+    if not config.serves_local_user():
         return _open_remote_dashboard()
     try:
         url = dashboard_embedded.open_for(config.DB_PATH, _dashboard_health(asyncio.get_running_loop()))
     except dashboard_store.StoreError as e:
         return error_response(str(e))
-    opened = bool(open_browser) and webbrowser.open(url)
+    # bug-918: the browser is given a page that sends it on, not the token's address.
+    opened = bool(open_browser) and webbrowser.open(dashboard_web.browser_address(url))
     return {
         "ok": True,
         "url": url,
         "read_only": True,
         "opened": opened,
         "hint": "Give this address to the person. It opens only on this machine and stops when the server stops.",
+        "deprecated": _DEPRECATED,
     }
 
 
@@ -3203,20 +3315,26 @@ def _open_remote_dashboard() -> dict:
             "for localhost), because the dashboard's session cookie is sent over https only."
         )
     try:
-        viewer = dashboard_scope.for_principal()
+        # Refuses a caller the dashboard cannot serve; the session reads the grants
+        # again on every request, so the scope itself is not kept.
+        dashboard_scope.for_principal()
     except PermissionError as e:
         return error_response(str(e))
     principal = acl.current_principal()
-    code = dashboard_remote.issue_link(viewer, principal.client_id if principal is not None else "")
+    code = dashboard_remote.issue_link(principal.client_id if principal is not None and acl.is_active() else "")
     return {
         "ok": True,
         "url": f"{config.DASHBOARD_PUBLIC_URL}{dashboard_remote.PREFIX}/#c={code}",
         "read_only": True,
         "expires_in_seconds": dashboard_remote.LINK_SECONDS,
         "hint": (
-            "Give this address to the person. It opens once, within two minutes, and "
-            "shows only the agents this connection can read."
+            "Give this address to the person, or open it in their browser through a file "
+            "only they can read that forwards to it. Do not pass it to a command: other "
+            "accounts on a machine can read a command's arguments. It opens once, within "
+            "ten minutes, signs the browser in for 30 days, and shows only the agents "
+            "this connection can read."
         ),
+        "deprecated": _REMOTE_DEPRECATED,
     }
 
 
@@ -3231,7 +3349,7 @@ def _secure_origin(url: str) -> bool:
 
 
 def _enable_dashboard(registry) -> None:
-    remote = config.transport() != "stdio"
+    remote = not config.serves_local_user()
     registry.auto_tool(
         "open_dashboard",
         _OPEN_REMOTE_DASHBOARD_DESCRIPTION if remote else _OPEN_DASHBOARD_DESCRIPTION,
@@ -3256,8 +3374,285 @@ def _enable_dashboard(registry) -> None:
 # Under stdio the page opens on the person's own machine. Over HTTP the server's
 # loopback is out of the person's reach, so the tool is there only with the remote
 # dashboard on, which serves the page from this server's own address.
-if config.DASHBOARD and (config.transport() == "stdio" or config.DASHBOARD_REMOTE):
+if config.DASHBOARD and (config.serves_local_user() or config.DASHBOARD_REMOTE):
     _enable_dashboard(registry)
+
+
+# =============================================================================
+# The gateways: the tools the default list leaves out, reached by name
+# =============================================================================
+
+# The tools a session uses. `tools/list` shows these and the gateways by default
+# (config.TOOL_SURFACE, below the guards); every other tool is an operation of one
+# gateway, under the name it has as a tool, so an instruction that names it still
+# leads to it.
+CORE_TOOLS = ("store", "reconstruct", "get_contents", "archive_episode", "update_memory", "delete_memory")
+
+# One gateway per kind of effect, because a host decides from a tool's annotations
+# whether to ask before running it: a call that only reads should not wait behind
+# the question asked of one that deletes.
+READ_GATEWAY, WRITE_GATEWAY, DESTRUCTIVE_GATEWAY = "read_ops", "write_ops", "destructive_ops"
+GATEWAYS = (READ_GATEWAY, WRITE_GATEWAY, DESTRUCTIVE_GATEWAY)
+
+# What each operation is for, in the words of its gateway's description. A tool
+# outside CORE_TOOLS without a line here fails the import, so a new tool cannot be
+# registered and left unreachable from the default list.
+_OPERATION_SUMMARIES = {
+    "recall": "search memories, returned as rows (reconstruct is the usual way to answer from memory)",
+    "recall_with_context": "recall, merged with the conversation turns you pass",
+    "traverse": "the declared relations around one entity",
+    "list_memories": "an agent's recent memories",
+    "list_episodes": "an agent's archived episodes",
+    "get_profile": "an agent's stored profile",
+    "get_recall_precision": "an agent's recall precision",
+    "get_operating_context": "the operating guidance this server serves",
+    "get_session_findings": "storage-integrity findings over the whole store",
+    "get_queue_status": "the background task queue",
+    "persistence_status": "whether writes are paused",
+    "open_dashboard": "the address of the read-only dashboard",
+    "check_health": "check the store's integrity",
+    "deep_check": "heuristic data-quality analysis",
+    "check_update": "whether a newer release exists",
+    "lock_memory": "protect a memory from edits and deletion",
+    "unlock_memory": "lift that protection",
+    "update_profile": "save an agent's profile",
+    "pause_persistence": "stop writes for a period (no-persist)",
+    "resume_persistence": "end that pause",
+    "calibrate_threshold": "recompute an agent's vector search threshold",
+    "set_recall_precision": "set an agent's recall precision and recalibrate",
+    "declare_associations": "declare entities and relations, or retract them",
+    "organize_folders": "create, rename, move and delete folders, and file records",
+    "delete_episode": "delete one episode",
+    "delete_agent_data": "delete everything an agent has stored",
+    "export_memories": "write an agent's records to a JSONL file",
+    "import_memories": "load records from a JSONL file",
+    "merge_memories": "copy or move one agent's records into another",
+    "migrate_channel_axis": "re-channel bridge-type memories",
+}
+
+# A tool that only reads when called bare, and whose one argument makes the call
+# repair or install. It is annotated for that argument, which would put a health
+# check behind the question a host asks before deleting. So the gateways split it:
+# the reading form keeps the tool's name and refuses the argument, and the form
+# that sets it has a name of its own among the destructive operations. One name,
+# one effect.
+_ESCALATIONS = {
+    "check_health": ("fix", "repair_health", "check the store's integrity and repair what it finds"),
+    "deep_check": ("fix", "repair_deep_check", "data-quality analysis that repairs what it finds"),
+    "check_update": ("apply", "apply_update", "install the newer release"),
+}
+
+_DESCRIBE = "describe"
+
+
+class _Operation(NamedTuple):
+    name: str  #: what a caller passes as `op`
+    tool: str  #: the registered tool that runs it
+    gateway: str
+    schema: dict  #: what `args` is checked against
+    summary: str
+    refuses: str = ""  #: an argument this form does not take
+    sets: tuple = ()  #: the argument this form always sends, as (name, value)
+
+
+def _without_property(schema: dict, name: str) -> dict:
+    properties = {key: value for key, value in (schema.get("properties") or {}).items() if key != name}
+    trimmed = {**schema, "properties": properties}
+    if "required" in schema:
+        trimmed["required"] = [key for key in schema["required"] if key != name]
+    return trimmed
+
+
+def _gateway_of(tool) -> str:
+    if tool.annotations.readOnlyHint:
+        return READ_GATEWAY
+    return DESTRUCTIVE_GATEWAY if tool.annotations.destructiveHint else WRITE_GATEWAY
+
+
+def _operations(tools) -> dict[str, _Operation]:
+    operations: dict[str, _Operation] = {}
+    for tool in tools:
+        if tool.name in CORE_TOOLS:
+            continue
+        summary = _OPERATION_SUMMARIES[tool.name]
+        if tool.name in _ESCALATIONS:
+            argument, repair, repair_summary = _ESCALATIONS[tool.name]
+            schema = _without_property(tool.inputSchema, argument)
+            operations[tool.name] = _Operation(tool.name, tool.name, READ_GATEWAY, schema, summary, refuses=argument)
+            operations[repair] = _Operation(
+                repair, tool.name, DESTRUCTIVE_GATEWAY, schema, repair_summary, refuses=argument, sets=(argument, True)
+            )
+        else:
+            operations[tool.name] = _Operation(tool.name, tool.name, _gateway_of(tool), tool.inputSchema, summary)
+    return operations
+
+
+_OPERATIONS = _operations(registry._tools)
+_TOOLS_BY_NAME = {tool.name: tool for tool in registry._tools}
+
+
+# A required argument that is not text says so in its operation's line: `args` is
+# an object of any shape to the client, which therefore cannot hold a model to
+# the type the operation's own schema asks for. An id sent as "3" is refused, and
+# naming the type here is cheaper than the round trip the refusal costs.
+_TYPE_NAMES = {"integer": "int", "number": "number", "boolean": "bool", "array": "list", "object": "object"}
+
+
+def _signature(operation: _Operation) -> str:
+    properties = operation.schema.get("properties") or {}
+    required = [name for name in properties if name in (operation.schema.get("required") or [])]
+    optional = [name for name in properties if name not in required]
+    typed = [f"{name}: {_TYPE_NAMES[kind]}" if (kind := properties[name].get("type")) in _TYPE_NAMES else name for name in required]
+    arguments = ", ".join(typed + ([f"[{', '.join(optional)}]"] if optional else []))
+    return f"- {operation.name}({arguments}): {operation.summary}"
+
+
+_GATEWAY_OPENINGS = {
+    READ_GATEWAY: "Run one of CPersona's read-only operations that the tool list does not show.",
+    WRITE_GATEWAY: "Run one of CPersona's operations that change settings or state and delete nothing, and that the tool list does not show.",
+    DESTRUCTIVE_GATEWAY: "Run one of CPersona's operations that can delete or overwrite records or files, or install software, and that the tool list does not show.",
+}
+_GATEWAY_USE = (
+    " Give its name in `op` and its own arguments in `args`; required arguments come first below,"
+    " optional ones in brackets."
+)
+_DESCRIBE_HERE = (
+    f" `{_DESCRIBE}` returns the full description and argument schema of any operation of"
+    f" {READ_GATEWAY}, {WRITE_GATEWAY} or {DESTRUCTIVE_GATEWAY} without running it."
+)
+_DESCRIBE_THERE = f" {READ_GATEWAY}'s `{_DESCRIBE}` returns an operation's full description and argument schema."
+_DESCRIBE_LINE = f"- {_DESCRIBE}(op): the full description and argument schema of an operation"
+
+
+def _gateway_description(gateway: str) -> str:
+    lines = [_signature(operation) for operation in _OPERATIONS.values() if operation.gateway == gateway]
+    if gateway == READ_GATEWAY:
+        return "\n".join([_GATEWAY_OPENINGS[gateway] + _GATEWAY_USE + _DESCRIBE_HERE, _DESCRIBE_LINE, *lines])
+    return "\n".join([_GATEWAY_OPENINGS[gateway] + _GATEWAY_USE + _DESCRIBE_THERE, *lines])
+
+
+def _described(operation: _Operation) -> dict:
+    """An operation as `describe` returns it, and as a refused `args` is answered."""
+    described = {
+        "op": operation.name,
+        "gateway": operation.gateway,
+        "description": _TOOLS_BY_NAME[operation.tool].description,
+        "arguments": operation.schema,
+    }
+    if operation.sets:
+        described["sets"] = dict([operation.sets])
+    return described
+
+
+def _unknown_operation(gateway: str, op) -> dict:
+    here = sorted(name for name, operation in _OPERATIONS.items() if operation.gateway == gateway)
+    if gateway == READ_GATEWAY:
+        here = [_DESCRIBE, *here]
+    if isinstance(op, str) and op in _OPERATIONS:
+        elsewhere = _OPERATIONS[op].gateway
+        return error_response(f"{op} is an operation of {elsewhere}, not of {gateway}", use=elsewhere, operations=here)
+    return error_response(f"{gateway} has no operation {op!r}", operations=here)
+
+
+def _describe(arguments: dict) -> dict:
+    name = arguments.get("op")
+    if not isinstance(name, str) or name not in _OPERATIONS:
+        return error_response(f"no operation {name!r} to describe", operations=sorted(_OPERATIONS))
+    return {"ok": True, **_described(_OPERATIONS[name])}
+
+
+def _gateway_handler(gateway: str):
+    async def run(op: str, args: dict) -> dict:
+        if gateway == READ_GATEWAY and op == _DESCRIBE:
+            return _describe(args)
+        operation = _OPERATIONS.get(op)
+        if operation is None or operation.gateway != gateway:
+            return _unknown_operation(gateway, op)
+        if operation.refuses and operation.refuses in args and not operation.sets:
+            # The reading form of a tool whose one argument repairs or installs:
+            # that argument is not this form's to take, whatever value it carries.
+            if args[operation.refuses] not in (None, False):
+                argument, repair, _ = _ESCALATIONS[operation.tool]
+                return error_response(
+                    f"{operation.name} through {gateway} only reads; {argument} belongs to {repair}",
+                    use=DESTRUCTIVE_GATEWAY,
+                    op=repair,
+                )
+        call = {key: value for key, value in args.items() if key != operation.refuses}
+        if gateway != READ_GATEWAY:
+            # A gateway that can change something runs nothing it was not exactly
+            # asked for. A tool called by its own name ignores an argument it does
+            # not declare; here that let a call meant to read an operation's
+            # description -- `args: {op: "describe"}` under repair_health -- run the
+            # repair. The refusal carries the description the caller was after.
+            strangers = sorted(set(call) - set(operation.schema.get("properties") or {}))
+            if strangers:
+                return error_response(
+                    f"{operation.name} does not take {', '.join(strangers)}; nothing was run", **_described(operation)
+                )
+        try:
+            jsonschema.validate(instance=call, schema=operation.schema)
+        except jsonschema.ValidationError as invalid:
+            return error_response(f"{operation.name} does not take these arguments: {invalid.message}", **_described(operation))
+        if operation.sets:
+            call[operation.sets[0]] = operation.sets[1]
+        # The operation's own handler, as the guards below leave it: the call is
+        # authorised and read exactly as a call to the tool by its own name is.
+        return await registry._handlers[operation.tool](call)
+
+    return run
+
+
+def _tool_schema_refusal(name: str, arguments: dict) -> str | None:
+    """Why ``name``'s argument schema refuses ``arguments``, or None when it takes them.
+
+    The MCP layer makes this check before it dispatches a call; a caller that
+    reaches a handler another way makes it here.
+    """
+    try:
+        jsonschema.validate(instance=arguments, schema=_TOOLS_BY_NAME[name].inputSchema)
+    except jsonschema.ValidationError as invalid:
+        return invalid.message
+    return None
+
+
+async def _tool_call(name: str, arguments: dict) -> dict:
+    # Looked up at each call: the handler as the access guard left it.
+    return await registry._handlers[name](arguments)
+
+
+async def _batch_writes(payload) -> tuple[int, dict]:
+    """The versioned API's write route (cpersona/batch.py), run by this server's tools."""
+    return await batch.run(payload, refusal=_tool_schema_refusal, call=_tool_call)
+
+
+_OP_PROPERTY = {"type": "string", "description": "The operation to run, by name."}
+_ARGS_PROPERTY = {"type": "object", "description": "The operation's own arguments."}
+
+registry.auto_tool(
+    "read_ops",
+    _gateway_description(READ_GATEWAY),
+    {"type": "object", "properties": {"op": _OP_PROPERTY, "args": _ARGS_PROPERTY}, "required": ["op"]},
+    _gateway_handler(READ_GATEWAY),
+    [("op", str), ("args", dict, None)],
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
+registry.auto_tool(
+    "write_ops",
+    _gateway_description(WRITE_GATEWAY),
+    {"type": "object", "properties": {"op": _OP_PROPERTY, "args": _ARGS_PROPERTY}, "required": ["op"]},
+    _gateway_handler(WRITE_GATEWAY),
+    [("op", str), ("args", dict, None)],
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False),
+)
+registry.auto_tool(
+    "destructive_ops",
+    _gateway_description(DESTRUCTIVE_GATEWAY),
+    {"type": "object", "properties": {"op": _OP_PROPERTY, "args": _ARGS_PROPERTY}, "required": ["op"]},
+    _gateway_handler(DESTRUCTIVE_GATEWAY),
+    [("op", str), ("args", dict, None)],
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False),
+)
 
 
 # Below the last registration and above the capability guard, so a call is
@@ -3283,9 +3678,59 @@ acl.install(registry)
 # the cached prefix the next session reads back. Every session pays for these
 # definitions whether it calls them or not, so the list stays short.
 ALWAYS_LOADED_TOOLS = ("reconstruct", "store", "archive_episode")
+# The gateways are loaded with the session too. A client that defers definitions
+# shows an agent tool names alone, and a gateway's name says nothing of the
+# operations behind it: asked to save a profile with only `write_ops` in view, an
+# agent stored an ordinary memory and reported the profile saved. Their
+# descriptions are where the operations are named, so they have to be read.
 for _tool in registry._tools:
-    if _tool.name in ALWAYS_LOADED_TOOLS:
+    if _tool.name in ALWAYS_LOADED_TOOLS or _tool.name in GATEWAYS:
         _tool.meta = {**(_tool.meta or {}), "anthropic/alwaysLoad": True}
+
+
+# The tools `tools/list` shows (cpersona/tool_surface.py). Every definition in the list
+# is read by every session of a client that loads the list whole, and some clients
+# print the definition of each tool an agent looks up, every time it looks; most
+# sessions call the same few tools. So the default list carries those and the
+# gateways that reach the rest, and the full list carries every tool by its own
+# name.
+#
+# Only the answer to `tools/list` is narrowed. Every tool stays registered: the
+# SDK validates a call against its own cache of definitions, which the handler
+# below fills with all of them before the answer is cut. That keeps a caller that
+# speaks the protocol directly working against either list. It does not carry an
+# agent past the list: a client builds the tools its model may call from
+# `tools/list`, so a name the list leaves out never reaches this server from one.
+SHOWN_BY_DEFAULT = frozenset(CORE_TOOLS + GATEWAYS)
+
+_list_every_tool = registry.server.request_handlers[ListToolsRequest]
+
+
+async def _list_the_shown_tools(req):
+    listed = (await _list_every_tool(req)).root
+    if tool_surface.surface() == tool_surface.FULL:
+        # Every tool under its own name; the gateways would only say each one twice.
+        shown = [tool for tool in listed.tools if tool.name not in GATEWAYS]
+    else:
+        shown = [tool for tool in listed.tools if tool.name in SHOWN_BY_DEFAULT]
+    return ServerResult(listed.model_copy(update={"tools": shown}))
+
+
+registry.server.request_handlers[ListToolsRequest] = _list_the_shown_tools
+
+
+def _tool_surface_of_the_request() -> str:
+    """What the client asked to be shown, from the header its relay sends; "" when
+    the request carries none or there is no request."""
+    try:
+        request = registry.server.request_context.request
+    except LookupError:
+        return ""
+    headers = getattr(request, "headers", None)
+    return (headers.get(tool_surface.HEADER, "") if headers is not None else "").strip().lower()
+
+
+tool_surface.read_connection_choice_with(_tool_surface_of_the_request)
 
 
 # =============================================================================
@@ -3343,6 +3788,69 @@ def _peer_is_remote(peer: str) -> bool:
     # An IPv4-mapped IPv6 address is that IPv4 address; ask the mapped one.
     address = getattr(address, "ipv4_mapped", None) or address
     return not address.is_loopback
+
+
+# The browser origins the CORS policy admits.
+_CORS_ORIGINS = ("https://claude.ai", "https://www.claude.ai")
+
+
+def _names_this_machine(value: str) -> bool:
+    """Does this Host value or Origin name localhost or a loopback address?"""
+    try:
+        name = urlparse(value if "//" in value else "//" + value).hostname
+    except ValueError:
+        return False
+    return bool(name) and not _peer_is_remote(name)
+
+
+def _foreign_browser_refusal(headers) -> JSONResponse | None:
+    """bug-919: the answer to a web page on another site, or None to serve.
+
+    Without authentication, Host and Origin are all that tell a local client
+    from a page that pointed its own host name at 127.0.0.1 (DNS rebinding): a
+    browser always sends Host, and sends Origin on a POST. A client that is not
+    a browser may send neither, and is served.
+    """
+    host = headers.get("host")
+    if host and not _names_this_machine(host):
+        return JSONResponse(
+            {"error": "Without authentication this server answers only requests addressed to localhost or a loopback address."},
+            status_code=421,
+        )
+    origin = headers.get("origin")
+    if origin and origin not in _CORS_ORIGINS and not _names_this_machine(origin):
+        return JSONResponse(
+            {"error": "Without authentication this server refuses requests from a web page on another site."},
+            status_code=403,
+        )
+    return None
+
+
+def _foreign_origin_refusal(headers) -> JSONResponse | None:
+    """bug-927: with credentials, the answer to a web page on another site, or None to serve.
+
+    The MCP Streamable HTTP transport requires a server to validate the Origin
+    header on every incoming connection and to answer 403 when it is present and
+    invalid. Host is not checked here: an authenticated deployment behind a
+    proxy or tunnel is addressed by its public host name. An Origin is valid when
+    it is one the CORS policy admits, when it names this machine, or when it names
+    the host the request was sent to (the same site). A request without an Origin
+    comes from a client that is not a browser, and is served.
+    """
+    origin = headers.get("origin")
+    if not origin or origin in _CORS_ORIGINS or _names_this_machine(origin):
+        return None
+    try:
+        origin_host = urlparse(origin).netloc.lower()
+    except ValueError:
+        origin_host = ""
+    host = (headers.get("host") or "").lower()
+    if origin_host and origin_host == host:
+        return None
+    return JSONResponse(
+        {"error": "This server refuses requests from a web page on another site."},
+        status_code=403,
+    )
 
 
 class _OAuthDiscovery(NamedTuple):
@@ -3598,11 +4106,10 @@ class RequestBodyBudgetMiddleware:
     unauthenticated flood is refused before this sees it — by the credential
     check, not by this budget.
 
-    ``mode`` decides what crossing the budget costs, and defaults to ``warn``
-    (config.HTTP_BODY_LIMIT_MODE): the body is delivered whole and the crossing
-    is reported. ``reject`` answers 413 and stops reading. Both paths are here
-    and both are tested, so turning enforcement on is a change of default rather
-    than a new code path written under release pressure.
+    ``mode`` decides what crossing the budget costs, and defaults to ``reject``
+    (config.HTTP_BODY_LIMIT_MODE): 413, and the rest is not read. ``warn``
+    delivers the body and reports the crossing; the MCP transport behind it is
+    handed the same budget and refuses the body itself (bug-959).
     """
 
     def __init__(self, app, max_bytes: int | None = None, mode: str | None = None):
@@ -3612,15 +4119,13 @@ class RequestBodyBudgetMiddleware:
         if self.mode not in ("warn", "reject", "off"):
             # An operator who misspells the mode gets the documented default and
             # is told, rather than silently getting whichever branch an unknown
-            # string happens to miss. Fail-safe, not fail-open: `warn` is the
-            # setting that changes nothing about what is served, and `off` — the
-            # other candidate for a fallback — would answer a typo by removing
-            # the measurement the typo was reaching for.
+            # string happens to miss. Fail-safe, not fail-open: `off` would answer
+            # a typo by removing the limit the typo was reaching for.
             logger.warning(
-                "CPERSONA_HTTP_BODY_LIMIT_MODE=%r is not one of warn/reject/off; using 'warn'",
+                "CPERSONA_HTTP_BODY_LIMIT_MODE=%r is not one of warn/reject/off; using 'reject'",
                 self.mode,
             )
-            self.mode = "warn"
+            self.mode = "reject"
         #: Requests whose body exceeded the budget, this process, all paths.
         self.over_budget_requests = 0
 
@@ -3652,8 +4157,9 @@ class RequestBodyBudgetMiddleware:
             (
                 "The request was answered 413 and the rest of the body was not read."
                 if self.mode == "reject"
-                else "The body was served in full; raise the budget if this traffic is "
-                "legitimate, or set CPERSONA_HTTP_BODY_LIMIT_MODE=reject to refuse it."
+                else "The body was passed on, and the MCP transport refuses a body over the "
+                "same budget; raise the budget if this traffic is legitimate, or set "
+                "CPERSONA_HTTP_BODY_LIMIT_MODE=reject to refuse it here."
             ),
         )
 
@@ -3893,10 +4399,15 @@ class BearerTokenMiddleware:
             # because every other path below must stay refused.
             await self.app(scope, receive, send)
             return
+        # bug-1021: OPTIONS is checked like every other method. CORSMiddleware,
+        # outside this one, answers a browser preflight before it gets here.
         request = Request(scope, receive)
-        if request.method == "OPTIONS":
-            await self.app(scope, receive, send)
-            return
+        if self.acl_config is not None or self.auth_token:
+            # bug-927: the transport requires the Origin check with credentials too.
+            refusal = _foreign_origin_refusal(request.headers)
+            if refusal is not None:
+                await refusal(scope, receive, send)
+                return
         if self.acl_config is not None:
             # ACL mode (docs/ACL_DESIGN.md §5.1): resolve the bearer token to a
             # Principal and carry it to the dispatch guard via contextvar. The
@@ -3918,6 +4429,11 @@ class BearerTokenMiddleware:
             return
         if not self.auth_token:
             self._warn_once_if_remotely_reached(request)
+            # bug-919: no credential to check, so refuse a foreign Host or Origin.
+            refusal = _foreign_browser_refusal(request.headers)
+            if refusal is not None:
+                await refusal(scope, receive, send)
+                return
         if self.auth_token:
             token = _bearer_credential(request.headers.get("authorization", ""))
             # A missing/malformed header yields an empty token, which must
@@ -4050,8 +4566,11 @@ def _build_http_app(auth_token: str, mcp_endpoint, lifespan, acl_config: "acl.Ac
     if remote_dashboard:
         # Ahead of Mount("/"), which matches every path. The dashboard checks its
         # own session cookie; the bearer check lets only this prefix through.
+        # The read API goes with it (the same switch, the same reach rules), behind
+        # the bearer check: a caller reads what the dashboard would show them.
         routes = [
-            Mount(dashboard_remote.PREFIX, app=dashboard_remote.make_app(config.DB_PATH, _dashboard_health))
+            Mount(dashboard_remote.PREFIX, app=dashboard_remote.make_app(config.DB_PATH, _dashboard_health, bearer=auth_token)),
+            Mount(dashboard_api.PREFIX, app=dashboard_api.make_app(config.DB_PATH, dashboard_api.caller_viewer, _dashboard_health)),
         ] + routes
     if oauth is not None:
         # RFC 9728 (docs/OAUTH_DESIGN.md §7). The SDK builds the route and the
@@ -4080,7 +4599,7 @@ def _build_http_app(auth_token: str, mcp_endpoint, lifespan, acl_config: "acl.Ac
         middleware=[
             Middleware(
                 CORSMiddleware,
-                allow_origins=["https://claude.ai", "https://www.claude.ai"],
+                allow_origins=list(_CORS_ORIGINS),
                 allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
                 allow_headers=[
                     "Authorization",
@@ -4105,14 +4624,19 @@ def _build_http_app(auth_token: str, mcp_endpoint, lifespan, acl_config: "acl.Ac
     )
 
 
-# The SDK's own ceiling on a request body, set out of reach on purpose (bug-805).
-# From mcp 1.29.0 the session manager answers 413 to any body over 4 MiB before
-# the transport sees it. This server already budgets request bodies in
-# RequestBodyBudgetMiddleware, and a second, fixed limit behind it overrules
-# that setting: under the default `warn` a body over 4 MiB was refused while
-# the budget logged that it had been served in full, and a budget raised above
-# 4 MiB changed nothing. One limit decides, and it is the configurable one.
-_SDK_BODY_LIMIT = sys.maxsize
+def _sdk_body_limit() -> int:
+    """The SDK's own ceiling on a request body: the configured budget.
+
+    From mcp 1.29.0 the session manager answers 413 to a body over this limit,
+    and buffers the body whole below it. Its fixed 4 MiB default would overrule
+    CPERSONA_HTTP_MAX_BODY_BYTES (bug-805), so it is handed that budget instead.
+    bug-959: never sys.maxsize unless the mode is `off`, because under `warn` the
+    budget delivers the body, and this buffer is then the only bound on it.
+    """
+    if config.HTTP_BODY_LIMIT_MODE == "off":
+        return sys.maxsize
+    # The SDK refuses a limit below 1 at construction.
+    return max(config.HTTP_MAX_BODY_BYTES, 1)
 
 
 def _http_session_manager():
@@ -4128,7 +4652,7 @@ def _http_session_manager():
     return StreamableHTTPSessionManager(
         app=registry.server,
         stateless=True,
-        max_request_body_size=_SDK_BODY_LIMIT,
+        max_request_body_size=_sdk_body_limit(),
     )
 
 
@@ -4197,6 +4721,271 @@ async def _run_http_server():
     await server.serve()
 
 
+class _Activity:
+    """When the local service was last used, and whether a request is in progress."""
+
+    def __init__(self) -> None:
+        self.in_flight = 0
+        self.last = time.monotonic()
+
+    def idle_for(self) -> float:
+        return 0.0 if self.in_flight else time.monotonic() - self.last
+
+
+# A relay's connection name: what service.connection_id() makes (32 hex digits).
+# Anything else is ignored rather than refused; the name is a bucket, not a credential.
+_CONNECTION_NAME = re.compile(r"[0-9a-f]{8,64}")
+
+
+class LocalServiceMiddleware:
+    """The local service's door (docs/LOCAL_SERVICE_DESIGN.md, "What the service accepts").
+
+    Every request carries the service's token, which only the owner's relays can
+    read (the service directory is owner-only). The Host header must name the
+    loopback address, so a web page that rebinds a name of its own to 127.0.0.1
+    cannot reach the service through the person's browser, and an Origin header
+    must not name another site (the HTTP transport's check). The relay's connection
+    name becomes the bucket of callers that declare no session key, and with an
+    ACL configured every request is the reserved "local" principal, as the stdio
+    process it replaces was.
+    """
+
+    def __init__(self, app, token: str, port: int, activity: _Activity):
+        self.app = app
+        self.token = token.encode("utf-8")
+        self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        self.activity = activity
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        token = _bearer_credential(headers.get("authorization", ""))
+        if (
+            headers.get("host", "") not in self.hosts
+            or not token
+            or not hmac.compare_digest(token.encode("utf-8"), self.token)
+        ):
+            from starlette.responses import JSONResponse
+
+            await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
+            return
+        # The Origin check the HTTP transport makes with credentials, as the MCP
+        # transport asks of a server: a web page on another site is refused even
+        # if the token ever reached it.
+        refusal = _foreign_origin_refusal(headers)
+        if refusal is not None:
+            await refusal(scope, receive, send)
+            return
+        name = headers.get(service.CONNECTION_HEADER.lower(), "")
+        connection_token = session.CONNECTION.set(name if _CONNECTION_NAME.fullmatch(name) else None)
+        principal_token = acl.set_principal(acl.Principal(acl.LOCAL_CLIENT_ID)) if acl.is_active() else None
+        self.activity.in_flight += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.activity.in_flight -= 1
+            self.activity.last = time.monotonic()
+            if principal_token is not None:
+                acl.reset_principal(principal_token)
+            session.CONNECTION.reset(connection_token)
+
+
+def _local_service_settings() -> dict:
+    try:
+        settings = json.loads(os.environ.get("CPERSONA_SERVICE_SETTINGS", "") or "{}")
+    except ValueError:
+        return {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def _build_local_service_app(token: str, port: int, mcp_endpoint, lifespan, activity: _Activity, stop, stopping):
+    """The local service's app: the MCP endpoint, two small routes and the read
+    API (``/api/v1``, cpersona/dashboard/api.py), behind one door.
+
+    No CORS (no browser page talks to it), no OAuth and no catch-all mount: a path
+    that is not listed answers 404 rather than reaching the MCP endpoint.
+    """
+    from starlette.applications import Starlette
+    from starlette.middleware import Middleware
+    from starlette.responses import JSONResponse
+    from starlette.routing import Mount, Route
+
+    async def instance(_request):
+        if stopping():
+            # Still listening while it shuts down: a relay that took this answer
+            # would send its client's messages to a service about to close them.
+            return JSONResponse({"service": "cpersona", "stopping": True}, status_code=503)
+        return JSONResponse(
+            {
+                "service": "cpersona",
+                "version": __version__,
+                "key": os.environ.get("CPERSONA_SERVICE_KEY", ""),
+                "store": os.path.abspath(config.DB_PATH),
+                "pid": os.getpid(),
+                "settings": _local_service_settings(),
+                "idle_minutes": config.SERVICE_IDLE_MINUTES,
+            }
+        )
+
+    async def stop_service(_request):
+        stop()
+        return JSONResponse({"stopping": True})
+
+    async def mcp(scope, receive, send):
+        if stopping():
+            # A service on its way out runs nothing more: the relay takes this
+            # answer as a message that was not read, and sends it to the next service.
+            await JSONResponse({"service": "cpersona", "stopping": True}, status_code=503)(scope, receive, send)
+            return
+        await mcp_endpoint(scope, receive, send)
+
+    reads = dashboard_api.make_app(
+        config.DB_PATH,
+        dashboard_api.caller_viewer,
+        _dashboard_health,
+        local=True,
+        beside={"instance": ("GET", "HEAD"), "stop": ("POST",)},
+        # Only here. An HTTP server mounts the same app without it, so a write
+        # route on a public address waits for the review of how callers sign in.
+        writes=_batch_writes,
+    )
+
+    async def api(scope, receive, send):
+        if stopping():
+            # As for a message: a reader sent this answer asks the next service.
+            await JSONResponse({"service": "cpersona", "stopping": True}, status_code=503)(scope, receive, send)
+            return
+        await reads(scope, receive, send)
+
+    return Starlette(
+        routes=[
+            Route("/api/v1/instance", instance, methods=["GET"]),
+            Route("/api/v1/stop", stop_service, methods=["POST"]),
+            # After the two routes above, which it would otherwise answer 404 for.
+            Mount(dashboard_api.PREFIX, app=api),
+            Mount("/mcp", app=mcp),
+        ],
+        middleware=[
+            Middleware(RequestBodyBudgetMiddleware),
+            Middleware(LocalServiceMiddleware, token=token, port=port, activity=activity),
+        ],
+        lifespan=lifespan,
+    )
+
+
+async def _idle_watch(activity: _Activity, stop, limit: float, interval: float = 60.0) -> None:
+    """Stop the service once nothing has used it for ``limit`` seconds (0 = never).
+
+    A relay's heartbeat is a request, so an open client keeps its service.
+    """
+    if limit <= 0:
+        return
+    while True:
+        await asyncio.sleep(min(interval, limit))
+        if activity.idle_for() >= limit:
+            logger.info("Local service idle for %.0f minute(s); stopping", limit / 60)
+            stop()
+            return
+
+
+async def _record_watch(key: str, token: str, stop, grace: float) -> None:
+    """Stop the service if, ``grace`` seconds after it started, its record does not
+    name it.
+
+    The relay that starts a service records it once it answers, and ends it if
+    starting fails. A relay killed by a signal while it waits does neither, and the
+    service would run unrecorded: no relay finds it, `cpersona service stop` does
+    not list it, and the next relay starts a second writer on the same store. Its
+    token is the service's own, so a record naming another token is another
+    service's.
+    """
+    await asyncio.sleep(grace)
+    info = service._read_info(key)
+    if info is None or info.get("token") != token:
+        logger.warning("Local service was never recorded as the service for its store; stopping")
+        stop()
+
+
+#: The local service's hold on its store's liveness lock (service.hold_liveness),
+#: kept open for as long as the process runs.
+_liveness_fd: int | None = None
+
+
+def _hold_service_liveness() -> None:
+    """Take the store's liveness lock before the local service opens anything, or exit.
+
+    The lock is held while a service runs, so finding it held means another
+    service runs for this store, and serving as well would make two writers. The
+    relays never start one while the lock is held; this is the backstop.
+    """
+    global _liveness_fd
+    key = os.environ.get("CPERSONA_SERVICE_KEY", "")
+    if not key:
+        raise RuntimeError("the local service needs CPERSONA_SERVICE_KEY; it is started by the stdio relay")
+    fd = service.hold_liveness(key)
+    if fd is None:
+        logger.error(
+            "Another CPersona local service is running for this store (it holds %s); this one exits without serving",
+            service.alive_path(key),
+        )
+        raise SystemExit(1)
+    _liveness_fd = fd
+
+
+async def _run_local_service():
+    """Run the local service that stdio clients relay to (cpersona/service.py)."""
+    import contextlib
+    from collections.abc import AsyncIterator
+
+    import uvicorn
+    from starlette.applications import Starlette
+
+    token = os.environ.get("CPERSONA_SERVICE_TOKEN", "")
+    port = _resolve_http_port()
+    session_manager = _http_session_manager()
+    activity = _Activity()
+    holder: dict = {}
+
+    def stop() -> None:
+        holder["stopping"] = True
+        if "server" in holder:
+            holder["server"].should_exit = True
+
+    async def mcp_endpoint(scope, receive, send):
+        await session_manager.handle_request(scope, receive, send)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        async with session_manager.run():
+            watch = asyncio.create_task(_idle_watch(activity, stop, config.SERVICE_IDLE_MINUTES * 60.0))
+            recorded = asyncio.create_task(
+                _record_watch(
+                    os.environ.get("CPERSONA_SERVICE_KEY", ""), token, stop, service.START_TIMEOUT_SECS + 30.0
+                )
+            )
+            logger.info("CPersona local service ready on 127.0.0.1:%d (pid %d)", port, os.getpid())
+            try:
+                yield
+            finally:
+                for task in (watch, recorded):
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+    app = _build_local_service_app(
+        token, port, mcp_endpoint, lifespan, activity, stop, lambda: holder.get("stopping", False)
+    )
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    holder["server"] = server
+    await server.serve()
+
+
 def _preflight_http_auth() -> None:
     """Refuse an unauthenticated HTTP start before anything expensive happens.
 
@@ -4214,6 +5003,12 @@ def _preflight_http_auth() -> None:
     Runs for the HTTP transport only, and silently for stdio, which has no bind
     and no token.
     """
+    if config.transport() == "local-service":
+        # Started by a relay with a fresh token; without one every request would
+        # be refused, and a service nobody can reach should not hold the store.
+        if not os.environ.get("CPERSONA_SERVICE_TOKEN", ""):
+            raise RuntimeError("the local service needs CPERSONA_SERVICE_TOKEN; it is started by the stdio relay")
+        return
     if config.transport() != "streamable-http":
         return
     if os.environ.get("CPERSONA_ACL_FILE", ""):
@@ -4481,6 +5276,9 @@ async def main():
     # Before the database, the embedding backend and the queue — see the
     # docstring for what a restart loop costs when this runs last instead.
     _preflight_http_auth()
+    if config.transport() == "local-service":
+        # Before the database too: a second service for the store opens nothing.
+        _hold_service_liveness()
 
     # bug-275: before the client, because an unsupported mode is a startup
     # failure and not a per-call one. Constructing the client anyway produced a
@@ -4590,11 +5388,23 @@ async def main():
         # should not keep paying a row per update and delete.
         await vector_index.on_startup()
 
+        # Note the database for `cpersona dashboard`, which a terminal or a desktop
+        # shortcut runs without the MCP client's configuration (known_stores.py).
+        # A local service notes the settings it runs with too: the dashboard starts
+        # the service with them when none is running.
+        from cpersona import known_stores
+        from cpersona import service as local_service
+
         transport = config.transport()
+        noted = transport == "local-service"
+        known_stores.remember(config.DB_PATH, local_service.store_settings() if noted else None)
+
         if transport == "stdio":
             await _run_stdio_server()
         elif transport == "streamable-http":
             await _run_http_server()
+        elif transport == "local-service":
+            await _run_local_service()
         else:
             raise ValueError(f"Unknown transport: {transport}")
     finally:
@@ -4612,26 +5422,34 @@ async def main():
             update_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await update_task
-        if tasks._task_queue:
-            await tasks._task_queue.stop()
-        await close_db()
-        if vector._embedding_client:
-            await vector._embedding_client.close()
+        # Each step runs whatever the one before it raised, and leaves nothing
+        # behind in the module that held it: a stopped queue or a closed client
+        # left set is what the next main() in the same process (a host that
+        # restarts the server, a test) would pick up.
+        try:
+            if tasks._task_queue:
+                await tasks._task_queue.stop()
+        finally:
+            tasks._task_queue = None
+            try:
+                await close_db()
+            finally:
+                client, vector._embedding_client = vector._embedding_client, None
+                if client:
+                    await client.close()
+
+
+def serve():
+    """Start the server in this process (the transport the environment names)."""
+    asyncio.run(main())
 
 
 def run():
-    """Synchronous entry point for the ``cpersona`` console script and
-    ``python -m cpersona``.
+    """Kept for callers that import it (the repository's root ``server.py``);
+    the command's choices live in :mod:`cpersona.entry`."""
+    from cpersona.entry import run as entry_run
 
-    ``cpersona dashboard [...]`` opens the read-only dashboard instead of starting
-    the server. Every other invocation starts the server as before; the server
-    takes no arguments, so no existing client configuration means anything else.
-    """
-    if sys.argv[1:2] == ["dashboard"]:
-        from cpersona.dashboard.__main__ import main as dashboard_main
-
-        sys.exit(dashboard_main(sys.argv[2:]))
-    asyncio.run(main())
+    entry_run()
 
 
 if __name__ == "__main__":

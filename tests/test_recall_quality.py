@@ -7,27 +7,19 @@ Covers four upstream cloto-mcp-servers/servers/cpersona patches:
 - v2.4.14 (dee2ec8): episode boundary soft penalty
 """
 
-import os
-import tempfile
-
 import pytest
 import pytest_asyncio
 
-# Override DB path BEFORE importing server modules
-_tmpdir = tempfile.mkdtemp()
-os.environ["CPERSONA_DB_PATH"] = os.path.join(_tmpdir, "test_recall_quality.db")
-os.environ["CPERSONA_EMBEDDING_MODE"] = "none"
-
-from cpersona import admin_handlers # noqa: E402
-from cpersona import config # noqa: E402
-from cpersona.database import get_db  # noqa: E402
-from cpersona.memory_handlers import (  # noqa: E402
+from cpersona import admin_handlers
+from cpersona import config
+from cpersona.database import get_db
+from cpersona.memory_handlers import (
     _apply_quality_gate,
     _autocut,
     _episode_boundary_factor,
     _get_episode_boundary_ts,
 )
-from cpersona.utils import _parse_timestamp_utc  # noqa: E402
+from cpersona.utils import _parse_timestamp_utc
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -62,6 +54,37 @@ def test_autocut_cuts_at_relative_gap():
         {"_cosine": 0.25},
     ]
     assert _autocut(results) == results[:2]
+    # The ratio is taken against the top score, not as an absolute distance:
+    # a 0.10 drop under a 0.30 top is a third of the scale and is a break, so
+    # an absolute-gap threshold (0.10 < 0.15) would keep the off-topic tail.
+    low_scale = [
+        {"_cosine": 0.30},
+        {"_cosine": 0.20},
+        {"_cosine": 0.19},
+    ]
+    assert _autocut(low_scale) == low_scale[:1]
+    # The denominator is the top score, not the tail: a 0.02 step is 0.10 of
+    # the 0.20 top (noise) but 0.17 of the 0.12 tail, so measuring against the
+    # tail would cut this evenly spaced list after its first row.
+    even_steps = [
+        {"_cosine": 0.20},
+        {"_cosine": 0.18},
+        {"_cosine": 0.16},
+        {"_cosine": 0.14},
+        {"_cosine": 0.12},
+    ]
+    assert _autocut(even_steps) == even_steps
+    # Nor is the denominator the mean or the runner-up: a 0.14 step is 0.14 of
+    # the 1.0 top (noise) but 0.19 of the 0.72 mean and 0.16 of the 0.86
+    # second score, so either of those would cut this list after its first row.
+    top_scaled_steps = [
+        {"_cosine": 1.0},
+        {"_cosine": 0.86},
+        {"_cosine": 0.72},
+        {"_cosine": 0.58},
+        {"_cosine": 0.44},
+    ]
+    assert _autocut(top_scaled_steps) == top_scaled_steps
 
 
 def test_autocut_ignores_uniform_distribution():
@@ -94,6 +117,21 @@ def test_autocut_zero_top_score_returns_unchanged():
     """A non-positive top score has no meaningful ratio — return as-is."""
     results = [{"_cosine": 0.0}, {"_cosine": 0.0}]
     assert _autocut(results) == results
+    # Two rows stop at the small-set floor before the score is looked at, so
+    # the zero-top case needs at least AUTOCUT_MIN_RESULTS rows to reach the
+    # ratio. Without the non-positive guard these lists raise instead of
+    # coming back whole.
+    cases = [
+        [{"_cosine": 0.0}] * config.AUTOCUT_MIN_RESULTS,
+        [{"_cosine": 0.0}, {"_cosine": -0.1}, {"_cosine": -0.5}],
+    ]
+    for rows in cases:
+        assert len(rows) >= config.AUTOCUT_MIN_RESULTS
+        try:
+            out = _autocut(rows)
+        except ZeroDivisionError:
+            pytest.fail(f"zero top score raised instead of returning the rows: {rows}")
+        assert out == rows
 
 
 def test_autocut_preserves_small_result_set():

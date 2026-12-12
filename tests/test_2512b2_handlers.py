@@ -446,9 +446,14 @@ async def test_the_adjacency_window_is_ordered_by_the_instant_not_the_text():
     db = await get_db()
     await db.execute("DELETE FROM memories WHERE agent_id = ?", (agent,))
     # 09:00+09:00 is 00:00Z -- the OLDEST of the three, but the largest as text.
+    # It is inserted in the MIDDLE, so a window cut by insertion order keeps it in
+    # either direction: rowid DESC takes rows 3 and 2, rowid ASC takes rows 1 and 2.
+    # Inserted first, rowid DESC would agree with the instant; inserted last, rowid
+    # ASC would -- and a sampler ordered by insertion would score the newest pair
+    # and pass.
     stamps = [
-        ("2026-09-06T09:00:00+09:00", b"\x00" * 32),
         ("2026-09-06T01:00:00+00:00", b"\x01" * 32),
+        ("2026-09-06T09:00:00+09:00", b"\x00" * 32),
         ("2026-09-06T02:00:00+00:00", b"\x02" * 32),
     ]
     # Content is unique per (agent, project, channel); vary the axis the test does
@@ -487,13 +492,29 @@ async def test_the_adjacency_window_is_ordered_by_the_instant_not_the_text():
     source = inspect.getsource(admin_handlers._temporal_adjacency_sims)
     assert "ORDER BY datetime(timestamp) DESC" in source, source
 
+    # The queries above are copies; this drives the sampler itself. The two newest
+    # rows carry positive vectors pointing the same way (cosine 1.0); the oldest
+    # carries the zero vector. A window cut by text order or by insertion order
+    # keeps the oldest row and drops the middle one, so its single pair scores 0.0
+    # instead of 1.0 -- while the same SQL string can still sit in the source as a
+    # comment.
+    sims = await admin_handlers._temporal_adjacency_sims(db, agent, 2, 600.0)
+    assert len(sims) == 1, (
+        f"a LIMIT 2 window should yield exactly one adjacent pair, got {list(sims)}"
+    )
+    assert math.isclose(float(sims[0]), 1.0, abs_tol=1e-6), (
+        f"the sampled pair scored {float(sims[0])}: the window kept the "
+        "chronologically oldest row (the zero vector) over a newer one"
+    )
+
 
 # ==========================================================================
 # bug-395 — the two calibration populations voted on their width separately.
 # ==========================================================================
 
 
-def test_the_positive_proxy_is_drawn_at_the_width_the_null_settled_on():
+@pytest.mark.asyncio
+async def test_the_positive_proxy_is_drawn_at_the_width_the_null_settled_on():
     """One threshold sweep is handed both populations, so they have to describe the
     same model. The proxy sampler now takes the width rather than voting again."""
     sig = inspect.signature(admin_handlers._temporal_adjacency_sims)
@@ -507,6 +528,90 @@ def test_the_positive_proxy_is_drawn_at_the_width_the_null_settled_on():
     assert "if target_dim is None:" in body, (
         "a supplied width must replace the independent vote, not sit beside it"
     )
+
+    # Driven on a corpus mid model swap: four older 16-wide rows and six newer
+    # 8-wide rows, one minute apart, so the window's own vote is 8. A sampler that
+    # keeps voting while the caller names 16 pairs the 8-wide rows (five pairs)
+    # and hands the sweep a population from the other model.
+    agent = "b2.395"
+    db = await get_db()
+    await db.execute("DELETE FROM memories WHERE agent_id = ?", (agent,))
+    base = datetime.datetime(2026, 9, 6, 0, 0, tzinfo=datetime.timezone.utc)
+    widths = [16] * 4 + [8] * 6
+    for n, width in enumerate(widths):
+        await db.execute(
+            "INSERT INTO memories (agent_id, project_id, content, timestamp, embedding) "
+            "VALUES (?, '', ?, ?, ?)",
+            (
+                agent,
+                f"width probe row {n}",
+                (base + datetime.timedelta(minutes=n)).isoformat(),
+                np.ones(width, dtype=np.float32).tobytes(),
+            ),
+        )
+    await db.commit()
+    try:
+        at_null_width = await admin_handlers._temporal_adjacency_sims(db, agent, 50, 30.0, target_dim=16)
+        assert len(at_null_width) == 3, (
+            f"asked for width 16 the sampler returned {len(at_null_width)} pairs; the "
+            "four 16-wide rows make three, so the supplied width was not the one used"
+        )
+        # The other direction, so a sampler that ignores the argument and happens to
+        # agree with one width cannot pass: naming 8 must give the 8-wide pairs.
+        at_other_width = await admin_handlers._temporal_adjacency_sims(db, agent, 50, 30.0, target_dim=8)
+        assert len(at_other_width) == 5, (
+            f"asked for width 8 the sampler returned {len(at_other_width)} pairs, not the five 8-wide ones"
+        )
+        # Without a width the window still settles one by its own vote.
+        own_vote = await admin_handlers._temporal_adjacency_sims(db, agent, 50, 30.0)
+        assert len(own_vote) == 5, own_vote
+    finally:
+        await db.execute("DELETE FROM memories WHERE agent_id = ?", (agent,))
+        await db.commit()
+
+    # The calls above name the width themselves; this drives the caller. The null
+    # sample reads every row, the adjacency window only rows whose timestamp parses,
+    # so the two populations vote on different rows: twenty 16-wide rows (nine with
+    # an unreadable stamp) against twelve 8-wide rows. The null settles on 16, while
+    # the timed rows alone vote 8 (eleven 16-wide, twelve 8-wide). The eleven timed
+    # 16-wide rows share one vector (ten pairs at cosine 1.0); the twelve 8-wide rows
+    # alternate between two orthogonal vectors (eleven pairs at 0.0). Both sides
+    # clear the ten-pair floor, so the proxy is temporal either way and pos_mean
+    # says which width the proxy was drawn at.
+    agent = "b2.395.caller"
+    start = datetime.datetime(2026, 9, 6, 0, 0, tzinfo=datetime.timezone.utc)
+    later = start + datetime.timedelta(days=1)
+    rows = []
+    for n in range(11):
+        rows.append(((start + datetime.timedelta(minutes=n)).isoformat(), np.eye(16)[0]))
+    for n in range(9):
+        rows.append(("not a timestamp", np.eye(16)[1 + n]))
+    for n in range(12):
+        rows.append(((later + datetime.timedelta(minutes=n)).isoformat(), np.eye(8)[n % 2]))
+    for n, (ts, vec) in enumerate(rows):
+        await db.execute(
+            "INSERT INTO memories (agent_id, project_id, content, timestamp, embedding) "
+            "VALUES (?, '', ?, ?, ?)",
+            (agent, f"caller width row {n}", ts, vec.astype(np.float32).tobytes()),
+        )
+    await db.commit()
+    try:
+        result = await admin_handlers.do_calibrate_threshold(agent, method="separation")
+        assert result["ok"] is True, result
+        assert result["embedding_dim"] == 16, (
+            f"the null sample should settle on the corpus majority 16, got {result['embedding_dim']}"
+        )
+        assert result["proxy_source"] == "temporal", result
+        # A caller that stops passing the null's width lets the window vote 8 on its
+        # own: the sweep then gets the orthogonal 8-wide pairs (mean 0.0) beside a
+        # 16-wide null and still answers ok with a temporal proxy.
+        assert math.isclose(result["pos_mean"], 1.0, abs_tol=1e-4), (
+            f"the positive proxy scored pos_mean {result['pos_mean']}: it was drawn "
+            "at a width other than the 16 the null sample settled on"
+        )
+    finally:
+        await db.execute("DELETE FROM memories WHERE agent_id = ?", (agent,))
+        await db.commit()
 
 
 def test_the_modal_width_is_a_property_of_the_corpus_not_of_the_scan():
@@ -645,6 +750,11 @@ DST_345 = "regress.b345.dst"
 ROWS_345 = 1200
 EMB_FLOATS_345 = 1024
 PAGE_345 = 500  # the bound the export path in the same file uses
+# bug-982: the copy lists the source's ids once, through an agent index, and fetches each
+# page by id, because paging from the last id read walked every agent's rows. That one
+# statement returns an id per source row and nothing of the corpus; the merge's row bound
+# caps it. It is pinned below and is the only read the page bound leaves out.
+ID_LIST_345 = "SELECT id FROM memories WHERE agent_id = ?"
 
 
 @pytest_asyncio.fixture
@@ -727,7 +837,11 @@ async def test_merge_reads_the_source_corpus_in_bounded_chunks_345(corpus_345, r
 
     reads = [r for r in record_fetchall_345 if "FROM memories" in r["sql"]]
     assert reads, f"no memories read recorded: {[r['sql'][:60] for r in record_fetchall_345]}"
-    unbounded = [{k: v for k, v in r.items() if k != "sql"} for r in reads if r["rows"] > PAGE_345]
+    id_lists = [(r["rows"], r["bytes"]) for r in reads if r["sql"] == ID_LIST_345]
+    assert id_lists == [(ROWS_345, 0)], f"the source's id list is not one corpus-free read: {id_lists}"
+    unbounded = [
+        {k: v for k, v in r.items() if k != "sql"} for r in reads if r["rows"] > PAGE_345 and r["sql"] != ID_LIST_345
+    ]
     assert not unbounded, (
         "one statement returned more of the source table than the bound the export path "
         f"in the same file uses ({PAGE_345}): {unbounded}"
@@ -744,7 +858,7 @@ async def test_the_materialisation_does_not_happen_under_the_write_lock_345(
     big_under_lock = [
         {k: v for k, v in r.items() if k != "sql"}
         for r in record_fetchall_345
-        if r["write_lock_held"] and r["rows"] >= ROWS_345 and "FROM memories" in r["sql"]
+        if r["write_lock_held"] and r["rows"] >= ROWS_345 and "FROM memories" in r["sql"] and r["sql"] != ID_LIST_345
     ]
     assert not big_under_lock, (
         "the whole source table was materialised while the process-wide write lock was "
@@ -762,8 +876,8 @@ async def test_one_merge_read_does_not_hold_the_whole_corpus_resident_345(
     copy_reads = [
         r
         for r in record_fetchall_345
-        # The copy pass spells its agent term `+agent_id` so the page walks the
-        # primary key; either spelling is a read of the source agent.
+        # The copy pass spells its page's agent term `+agent_id` so the page is
+        # fetched by id; either spelling is a read of the source agent.
         if ("FROM memories WHERE agent_id" in r["sql"] or "FROM memories WHERE +agent_id" in r["sql"])
         and r["rows"] > 1
     ]
@@ -1567,7 +1681,10 @@ async def test_an_unreadable_schema_version_is_reported(tmp_path):
 # bug-380 — one guard over two counts threw away the count that succeeded.
 # --------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_a_failed_metadata_query_does_not_erase_the_source_finding(clean_checks_db):
+async def test_a_failed_metadata_query_reports_the_check_as_crashed(clean_checks_db):
+    """A metadata count that raises gives check_crashed with the query's error and
+    no invalid_json finding: the check has no guard around its counts, so the
+    source count it already took is not reported."""
     db = clean_checks_db
     agent = "b380.agent"
     await db.execute(
@@ -1591,6 +1708,36 @@ async def test_a_failed_metadata_query_does_not_erase_the_source_finding(clean_c
             f"summary={summary!r} -- neither the stored corruption nor the query failure "
             "is reported"
         )
+        # A guard that swallows the metadata failure and answers with a zeroed
+        # source count still returns a non-empty list, but it tells the operator the
+        # source column is clean when one row was counted bad.
+        understated = [i for i in issues if "bad_source" in i and i["bad_source"] != 1]
+        assert not understated, (
+            f"the answer reports a source count other than the one row counted: {issues!r}"
+        )
+        # The check says it could not finish -- with the failing query's error -- so
+        # the run cannot read as a verified answer about that row.
+        carried = [i for i in issues if i.get("bad_source") == 1]
+        crashed = [
+            i
+            for i in issues
+            if i.get("type") == "check_crashed"
+            and i.get("check_name") == "invalid_json"
+            and "malformed" in i.get("detail", "")
+        ]
+        assert carried or crashed, (
+            "neither the source finding nor the metadata query failure survived into "
+            f"the answer: issues={issues!r} summary={summary!r}"
+        )
+        # The answer is the crash alone: the source count already taken is not
+        # carried, and no invalid_json finding is built from a partial count.
+        assert crashed, f"the metadata query failure is not reported: issues={issues!r}"
+        invalid_json = [i for i in issues if i.get("type") == "invalid_json"]
+        assert not carried and not invalid_json, (
+            "a failed metadata count produced an invalid_json finding instead of only "
+            f"check_crashed: issues={issues!r} summary={summary!r}"
+        )
+        assert issues == crashed, f"only the crashed-check finding is expected: issues={issues!r}"
     finally:
         await db.execute("DELETE FROM memories WHERE agent_id = ?", (agent,))
         await db.commit()
@@ -3029,6 +3176,11 @@ async def test_startup_activates_the_alias_ledger_for_a_per_subject_acl(
     previous_config, previous_ledger = acl.active_config(), acl.active_ledger()
     acl.activate(None)
     acl.activate_ledger(None)
+    # main() installs a MemoryTaskQueue and only stops it on the way out; without
+    # this the started queue outlives the test, and a later test that reads
+    # tasks._task_queue without setting it (blocks.building_enabled, for one) sees
+    # a queue it never set up.
+    monkeypatch.setattr(tasks, "_task_queue", None)
     try:
         monkeypatch.setenv("CPERSONA_ACL_FILE", str(_acl_config_file(tmp_path, clients)))
         monkeypatch.setenv("CPERSONA_ALIAS_LEDGER_PATH", str(tmp_path / "alias_ledger.json"))
@@ -3319,7 +3471,7 @@ async def test_the_disabled_queue_still_reports_the_retry_state(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_both_queue_branches_answer_on_the_same_keys(monkeypatch):
+async def test_both_queue_branches_answer_on_the_same_keys(monkeypatch, db):
     """What the finding is about is the difference between the two shapes."""
     monkeypatch.setattr(tasks, "_task_queue", None)
     inert = await admin_handlers.do_get_queue_status()
@@ -3338,6 +3490,16 @@ async def test_both_queue_branches_answer_on_the_same_keys(monkeypatch):
     live = await admin_handlers.do_get_queue_status()
 
     assert set(inert) == set(live), f"inert={sorted(inert)} live={sorted(live)}"
+
+    # The stand-in above only restates the keys by hand. The running branch returns
+    # whatever the real queue's get_status builds, so a key dropped or renamed there
+    # leaves the two deployments answering on different shapes while the stand-in
+    # still agrees with the inert literal.
+    monkeypatch.setattr(tasks, "_task_queue", tasks.MemoryTaskQueue())
+    real = await admin_handlers.do_get_queue_status()
+
+    assert real["enabled"] is True, real
+    assert set(inert) == set(real), f"inert={sorted(inert)} real queue={sorted(real)}"
 
 
 # ==========================================================================

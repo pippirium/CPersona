@@ -24,6 +24,7 @@ Five rules, each pinned on the path a caller actually reaches:
 import json
 import os
 import tempfile
+import types
 
 os.environ.setdefault("CPERSONA_DB_PATH", os.path.join(tempfile.mkdtemp(), "test_2611a1_u16.db"))
 os.environ.setdefault("CPERSONA_EMBEDDING_MODE", "none")
@@ -409,6 +410,25 @@ def test_bug531_an_operator_relink_takes_effect_on_the_next_call(tmp_path):
     assert ledger.resolve_or_issue(_ISSUER, "subB") == (_B, False)
     assert ledger.peek(_ISSUER, "subB") == _B
 
+    # The usual case: the file has sat untouched for a while before the
+    # operator edits it, so the ledger trusts the fingerprint it remembered
+    # instead of re-reading on every call. A relink that keeps the file's
+    # length and inode differs only in its modification time; a ledger that
+    # stops comparing that time keeps serving the old alias until a restart.
+    _C = "u-cccccccccccc"
+    assert len(_C) == len(_B)
+    now = os.stat(path).st_mtime
+    os.utime(path, (now - 60, now - 60))
+    assert ledger.peek(_ISSUER, "subB") == _B
+    inode, size = os.stat(path).st_ino, os.stat(path).st_size
+
+    _write_ledger(path, {_ISSUER: {"subA": _A, "subB": _C}})
+    os.utime(path, (now - 30, now - 30))
+    assert (os.stat(path).st_ino, os.stat(path).st_size) == (inode, size)
+
+    assert ledger.peek(_ISSUER, "subB") == _C, "a relink of a settled file went unseen"
+    assert ledger.resolve_or_issue(_ISSUER, "subB") == (_C, False)
+
 
 def test_bug531_a_removed_row_is_neither_served_nor_written_back(tmp_path):
     path = tmp_path / "alias_ledger.json"
@@ -421,6 +441,29 @@ def test_bug531_a_removed_row_is_neither_served_nor_written_back(tmp_path):
 
     ledger.resolve_or_issue(_ISSUER, "subC")  # an unrelated first sign-in
     assert "subB" not in _on_disk(path)[_ISSUER], _on_disk(path)
+    assert aliases.AliasLedger(str(path)).peek(_ISSUER, "subB") is None
+
+    # The usual case: the file has sat untouched for a while before the
+    # operator removes the row, so the ledger trusts the fingerprint it
+    # remembered. A removal saved in place at the same length (the editor kept
+    # the padding) leaves inode and size unchanged and differs only in its
+    # modification time; a ledger that stops comparing that time keeps the row
+    # live, and the next issuance writes it back to the file.
+    _write_ledger(path, {_ISSUER: {"subA": _A, "subB": _A}})
+    held = path.read_text(encoding="utf-8")
+    now = os.stat(path).st_mtime
+    os.utime(path, (now - 60, now - 60))
+    assert ledger.peek(_ISSUER, "subB") == _A
+    inode, size = os.stat(path).st_ino, os.stat(path).st_size
+
+    removed = json.dumps({"version": 1, "aliases": {_ISSUER: {"subA": _A}}}, sort_keys=True)
+    path.write_text(removed.ljust(len(held)), encoding="utf-8")
+    os.utime(path, (now - 30, now - 30))
+    assert (os.stat(path).st_ino, os.stat(path).st_size) == (inode, size)
+
+    ledger.resolve_or_issue(_ISSUER, "subD")  # an unrelated first sign-in
+    assert "subB" not in _on_disk(path)[_ISSUER], "a removed row of a settled file was written back"
+    assert ledger.peek(_ISSUER, "subB") is None, "a removal from a settled file went unseen"
     assert aliases.AliasLedger(str(path)).peek(_ISSUER, "subB") is None
 
 
@@ -456,6 +499,44 @@ def test_bug531_a_broken_edit_keeps_the_last_good_rows_until_it_parses(tmp_path)
 
     _write_ledger(path, {_ISSUER: {"subA": _B}})
     assert ledger.peek(_ISSUER, "subA") == _B
+
+
+def test_bug531_a_same_size_edit_inside_the_racy_window_is_reread(tmp_path, monkeypatch):
+    """Filesystems stamp mtime at a coarse grain, so an edit in place made soon
+    after a read can leave inode, size and mtime all unchanged. A file modified
+    that recently is not trusted by its fingerprint: every call re-reads it, so
+    the edit is served on the next call rather than after a restart."""
+    path = tmp_path / "alias_ledger.json"
+    _write_ledger(path, {_ISSUER: {"subA": _A}})
+    held = os.stat(path)
+    os.utime(path, ns=(held.st_mtime_ns, held.st_mtime_ns))
+    mtime = os.stat(path).st_mtime_ns
+    # A fixed clock keeps the file's age exact, however slowly the test runs.
+    clock = {"now": mtime}
+    monkeypatch.setattr(aliases, "time", types.SimpleNamespace(time_ns=lambda: clock["now"]))
+
+    # Read at the very tick of the save, and again late in the same window.
+    for age_ns in (0, 1_500_000_000):
+        clock["now"] = mtime + age_ns
+        _write_ledger(path, {_ISSUER: {"subA": _A}})
+        os.utime(path, ns=(mtime, mtime))
+        ledger = aliases.AliasLedger(str(path))
+        assert ledger.peek(_ISSUER, "subA") == _A
+        before = os.stat(path)
+
+        _write_ledger(path, {_ISSUER: {"subA": _B}})
+        os.utime(path, ns=(mtime, mtime))
+        after = os.stat(path)
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        )
+
+        # The fingerprint did not move, so only the re-read of a fresh file
+        # sees the relink; a ledger that trusts it keeps serving the old alias.
+        assert ledger.peek(_ISSUER, "subA") == _B, f"a same-size edit {age_ns}ns after the save went unseen"
+        assert ledger.resolve_or_issue(_ISSUER, "subA") == (_B, False)
 
 
 # ==========================================================================

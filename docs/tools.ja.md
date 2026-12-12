@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/tools.md@blob:fbbe3a3b4a40e3b0a79eb2f2eedfe295a3875306 -->
+<!-- i18n-source: docs/tools.md@blob:9d46037bafeef6fd21a51b8f864296e6efa945db -->
 
 # ツール一覧
 
@@ -17,7 +17,7 @@
 | `recall` | 3 層ハイブリッド検索で記憶を取り出します。**末尾の要素が最良のマッチ**です ([順序の契約](behavior-contracts.md#1-recall-return-order-last-is-best))。`trace: true` を渡すと、各段が何を残し・落とし・並べ替えたかの記録も返します。参照とスコアだけで、保存された本文は含みません ([想起の記録](RECALL_PROCESS_DESIGN.md#1-the-recall-trace))。`time_cue` を渡すと、答えがいつ保存されたかを確かさつきで伝えられます。その期間で見つかった行は決まった段数まで順位が上がり、その検索が見つけて答えに入っていない記録に最大 3 行の別枠 (確かさ別に 3 / 2 / 1) が取られます。品質ゲートを通る行は変わりません ([時期の手がかり](RECALL_PROCESS_DESIGN.md#2-the-loops-basic-form)) |
 | `recall_with_context` | 想起 *と同時に*、渡した会話履歴と重複排除しつつ統合します。返るのはスコア順ではなく**時系列**の統合です |
 | `get_contents` | recall が返したプレビュー参照 (`mem:<id>` / `ep:<id>`) を全文に展開します ([プレビュー階層の設計](RECALL_PREVIEW_TIER_DESIGN.md))。ref でレコードの一部 (overflow tree のノードまたは文字範囲) を指定することもでき、`reconstruct` の引用をレコード全体でなく前後のノードだけに展開できます |
-| `reconstruct` | recall の候補行から**想起単位**を構成します。選択・整列・役割付与であり、文章の合成はしません。`count` は上限であって充足目標や検索深度ではありません。探索の幅 (`top_k`、`max_hops`、`max_evidence`) は別に決める上限です ([出口の設計](RELIABLE_RECALL_2_6.md#7-reconstructive-recall-the-exit))。宣言された連想は、キーワード検索に使う別名の手がかり、関係した記録の束ね、item の内側にたどった根拠を足します ([契約](behavior-contracts.md#11-declared-associations-are-read-by-reconstruct-and-traverse-only)) |
+| `reconstruct` | recall の候補行から**想起単位**を構成します。選択・整列・役割付与であり、文章の合成はしません。`count` は上限であって充足目標や検索深度ではありません。探索の幅 (`top_k`、`max_hops`、`max_evidence`) は別に決める上限です ([出口の設計](RELIABLE_RECALL_2_6.md#7-reconstructive-recall-the-exit))。宣言された連想は、キーワード検索に使う別名の手がかり、関係した記録の束ねを足し、`mode: "full"` の時は item の内側にたどった根拠も足します ([契約](behavior-contracts.md#11-declared-associations-are-read-by-reconstruct-and-traverse-only))。2.7 からは `mode` を指定しない呼び出しには `lite` で答えます。`mode: "full"` は上限のない応答です |
 | `archive_episode` | セッション要約を保存します。同時に [エピソード境界](behavior-contracts.md#3-episode-boundary-penalty) を動かします。それ以前に書かれたものが減点されるのは `CPERSONA_EPISODE_PENALTY_ENABLED` を有効にした場合だけです (既定では無効) |
 | `update_memory` | 既存の記憶の内容を変更します。保存済みの事実を訂正するのはこのツールで、同じ `msg_id` での再 `store` ではありません |
 | `declare_associations` | 連想記憶を後から宣言します。別名付きの entity と、主語・述語・目的語の関係を、名指した記録に結び付けます。`retract` で宣言を取り消します。同じオブジェクトは `store` の `associations` に載せて渡すこともできます。そのまま保存され、`reconstruct` が読みます ([連想記憶の設計](ASSOCIATIVE_MEMORY_DESIGN.md)) |
@@ -69,7 +69,7 @@
 |---|---|
 | `export_memories` | 記憶・エピソード・プロフィールと宣言された連想 (entity・別名・言及・関係) を JSONL に書き出します。スキーマのバージョンに依存しないため論理バックアップも兼ねます ([バックアップ runbook](operations.md#backup-and-restore))。JSON でない `source` や `metadata` の値はそのテキストのまま運ばれ、元どおりに復元されます |
 | `import_memories` | その JSONL を読み戻し、宣言された連想を復元した記録に向け直します。冪等ですが、重複を判定する鍵は 1 つではありません。記憶は `msg_id` **と** project/channel スコープ内の同一内容で、エピソードは同一の要約で重複排除されます (エピソードは `msg_id` を持ちません)。保存できない値を含む行は拒否されて `errors` で報告され、ファイルの残りは復元されます。2.4.37 以前が書き出したエクスポートは project と channel の軸を持たないため、その行はグローバルプールに復元され、件数が `errors` で報告されます |
-| `merge_memories` | あるエージェントのデータを宣言された連想ごと別のエージェントへ、原子的に、重複排除つきで移動または複製します |
+| `merge_memories` | あるエージェントのデータを宣言された連想ごと別のエージェントへ、原子的に、重複排除つきで移動または複製します。統合は 1 つのトランザクションで行われ、そのあいだ他の書き込みはすべて待つため、50,000 行を超えるエージェントからの統合は断ります。それより大きいエージェントは `export_memories` と `import_memories` で移してください |
 | `migrate_channel_axis` | ブリッジ種別の記憶を、それについて宣言された連想とともに具体的なチャネルへ振り直します。日常運用ではなく一度きりの修復です |
 
 ## ヘルスと保守 { #health-and-maintenance }
@@ -92,7 +92,10 @@
 
 同じ判定は `recall` 応答に `update` キーとして乗ります (セッションごとに 1 回、
 伝えることがなければキー自体が付きません)。`check_health` でも `update_available`
-(info) または `version_yanked` (warn) の検出項目として現れます。
+(info) または `version_yanked` (warn) の検出項目として現れます。ACL を使う時、
+pip やソースチェックアウトで入れたサーバーの更新コマンドはサーバーのホスト上のパスを含むので、
+この 2 つがそれを示すのは、`check_update` と同じく全エージェントの読み取り権限を持つ呼び出し側だけです。
+ほかの呼び出し側にはインストールの方法と空の `command` が返ります。
 
 新しいリリースを示す答えには、そのリリースのリリースノートへのリンク `release_notes` が付き、
 `message` は更新の前にそれを読むようエージェントに求めます。プラグインを入れる・入れ替えるといった、
@@ -109,6 +112,12 @@
 副作用として更新が行われることはありません。インストールするのは `apply=true` だけ
 で、その後は**必ず再起動が必要**です。インストールを実行したプロセス自身が、
 古いコードのまま動いているからです。
+どの段もサーバーの作業ディレクトリではなく利用者のホームディレクトリ (無ければ
+ファイルシステムのルート) で、`PYTHONSAFEPATH=1` を付けて動きます。インストールに
+pip を使う時は `python -P -m pip` として起動するので、サーバーを起動したフォルダーに
+ある `pip` が動くことはありません。
+git と uv は `PATH` のうち絶対パスの項目だけから探し、見つけたフルパスで起動します。
+Windows の通常の探し方と違い、サーバーを起動したフォルダーを先に探すことはありません。
 
 拒否される構成が 2 つあり、それぞれ理由があります。`uvx` では実行環境が起動引数を
 キーとするキャッシュエントリなので、変更すべきは MCP クライアント側の設定です

@@ -283,7 +283,9 @@ def _seed_payload(**overrides) -> dict:
         "agent_thresholds": {"alice": 0.61, "bob": 0.58},
         "global_fused_gate": None,
         "agent_fused_gates": {"alice": 0.40, "bob": 0.33},
-        "fused_gate_signal": "confidence",
+        # bug-1015: the signal the live configuration measures; a gate stored under
+        # another one is neither restored nor carried.
+        "fused_gate_signal": "rrf",
         "agent_betas": {"alice": 1.5},
         "calibrated_at": "2026-07-01T00:00:00+00:00",
     }
@@ -364,7 +366,7 @@ def test_stored_globals_are_carried_forward(sidecar):
     carried = admin_handlers._stored_calibration_to_carry(1024)
 
     assert carried["global_threshold"] == 0.55
-    assert carried["fused_gate_signal"] == "confidence"
+    assert carried["fused_gate_signal"] == "rrf"
     assert carried["global_fused_gate"] is None
     assert "global_fused_gate" in carried, "a stored None is a value, not an absent key"
 
@@ -375,7 +377,7 @@ def test_a_global_axis_this_process_owns_is_not_carried(sidecar):
     carried = admin_handlers._stored_calibration_to_carry(1024)
 
     assert "global_threshold" not in carried, "measured here; the caller's live value wins"
-    assert carried["fused_gate_signal"] == "confidence"
+    assert carried["fused_gate_signal"] == "rrf"
 
 
 @pytest.mark.parametrize(
@@ -522,21 +524,35 @@ async def test_a_process_that_set_an_override_can_also_clear_it(db, live):
 async def test_a_failed_precision_set_gives_the_ownership_back(db, live):
     """A call that was told it failed must not have taken ownership on the way out.
 
-    ``set_recall_precision`` claims the beta axis before recalibrating, because the
-    recalibration is what persists the change. When the recalibration cannot run
-    (here: an agent with no embeddings at all) the override is rolled back — and
-    the claim has to roll back with it. Left behind, it teaches the NEXT
-    calibration that this process's silence about the agent is a deletion, so a
-    stored override disappears from the file because an unrelated call failed.
+    ``set_recall_precision`` claims the beta axis only after the recalibration has
+    succeeded and persisted the override, so a call whose recalibration cannot run
+    (here: an agent with no embeddings at all) ends with neither the override in
+    process memory nor the claim. A claim taken by a failed call would teach the
+    NEXT calibration that this process's silence about the agent is a deletion,
+    so a stored override would disappear from the file because an unrelated call
+    failed.
     """
     await _seed_embeddings(db, "measured")
     _write_sidecar(live, agent_betas={"tiny": 1.5})
 
     failed = await admin_handlers.do_set_recall_precision("tiny", "strict")
     assert failed["ok"] is False
-    assert "tiny" not in vector._agent_betas  # rolled back (bug-096/149)
+    assert "tiny" not in vector._agent_betas  # never applied (bug-096/149)
+    # The next sidecar write must still treat the stored override as someone else's
+    # entry and carry it. A claim left behind drops it from the carry, so this
+    # process's silence about the agent would be written out as a deletion.
+    assert admin_handlers._stored_agent_maps_to_carry(8)["agent_betas"] == {"tiny": 1.5}, (
+        "a failed set_recall_precision kept ownership of an override it never applied"
+    )
 
     assert (await admin_handlers.do_calibrate_threshold("measured"))["ok"] is True
+    # Carried, not adopted: a calibration of another agent writes the stored override
+    # back to the file without taking it into this process's recall weights. Owned,
+    # the write refreshes it from the file into memory, which only a process that
+    # restored the file or set the override itself is entitled to do.
+    assert "tiny" not in vector._agent_betas, (
+        "the failed call's leftover claim made the next calibration adopt the override"
+    )
 
     assert _stored(live)["agent_betas"] == {"tiny": 1.5}, (
         "a failed set_recall_precision deleted a stored override it never applied"
@@ -597,7 +613,7 @@ async def test_a_per_agent_calibration_keeps_the_stored_global_values(db, live):
         "so this one reset the recall floor of the whole deployment"
     )
     assert state["global_fused_gate"] == 0.31
-    assert state["fused_gate_signal"] == "confidence"
+    assert state["fused_gate_signal"] == "rrf"
 
 
 @pytest.mark.asyncio
@@ -709,10 +725,16 @@ async def test_a_measured_gate_owns_the_signal_it_was_measured_for(
     )
     assert state["fused_gate_signal"] != "rrf", "fixture drift: the stored signal must differ"
     assert state["agent_fused_gates"]["gated"] == result["fused_gate"]["threshold"]
-    assert state["agent_fused_gates"]["untouched"] == 0.33, "the carry still protects the rest"
+    # bug-1015: "untouched" was measured on the rrf signal. Carried into a file whose
+    # signal is now confidence, the next boot would apply it to a score it was not
+    # measured on, so it is not carried (and the configuration change alone makes the
+    # stored payload stale).
+    assert "untouched" not in state["agent_fused_gates"], (
+        "a gate measured on another signal was filed under the measured one"
+    )
 
     carried = admin_handlers._stored_agent_maps_to_carry(64)
-    assert carried["agent_fused_gates"] == {"untouched": 0.33}, (
+    assert carried["agent_fused_gates"] == {}, (
         "the measured gate is this process's to delete; it must not be carried back"
     )
 

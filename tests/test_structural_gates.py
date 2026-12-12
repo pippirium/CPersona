@@ -24,6 +24,7 @@ instead of a comment the analyser trusts blindly.
 
 import ast
 import importlib.util
+import os
 import pathlib
 import re
 
@@ -961,6 +962,37 @@ def test_pause_persistence_description_names_every_gated_tool():
         f"consults no_persist.is_paused() (audit C26): {missing}"
     )
 
+    # A substring match lets one name stand in for another: "lock_memory" is inside
+    # "unlock_memory", so dropping lock_memory from the prose would still read as named.
+    unnamed = sorted(
+        name
+        for name in gated
+        if name not in server.SETTING_GATED_TOOLS
+        and not re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", description)
+    )
+    assert not unnamed, (
+        "pause_persistence's description mentions these gated tools only inside other "
+        f"names, never as a tool of their own: {unnamed}"
+    )
+
+    # The write tools that no-op under a pause are the comma-separated list. A tool
+    # mentioned only in a later aside, such as "(store, archive_episode)", is not
+    # listed among the tools that go quiet, and an operator reading the list misses it.
+    runs = re.findall(r"(?<![A-Za-z0-9_])[a-z_]+(?:, [a-z_]+){4,}", description)
+    assert len(runs) == 1, f"expected one list of write tools in the description, found {runs}"
+    listed = set(runs[0].split(", "))
+    unlisted = sorted(gated - listed - _PAUSE_DOWNGRADED_TOOLS - set(server.SETTING_GATED_TOOLS))
+    assert not unlisted, (
+        "pause_persistence's description leaves these gated write tools out of its list "
+        f"of tools that go quiet: {unlisted}"
+    )
+
+
+#: Gated tools that keep running under a pause in a reduced form (forced dry run, or
+#: fix downgraded to false) instead of answering with the no-op body; the description
+#: names them in their own sentence, not in the list of write tools.
+_PAUSE_DOWNGRADED_TOOLS = {"migrate_channel_axis", "check_health", "deep_check"}
+
 
 def test_a_setting_gated_tool_passes_the_registry_gates_with_its_setting_on(tmp_path):
     """The gates above exempt a setting-gated tool from the registry they read with
@@ -1082,22 +1114,56 @@ def test_shipped_skill_lists_every_registered_tool():
 # --------------------------------------------------------------------------------------
 
 
+def _shipped_skill_dirs():
+    skills = sorted(p.parent for p in (PKG.parent / "plugin" / "skills").glob("*/SKILL.md"))
+    # Both shipped skills must be in the scan; a glob that silently matched fewer
+    # would turn every check below into a pass over nothing.
+    assert {p.name for p in skills} >= {"cpersona-memory", "cpersona-onboarding"}, skills
+    return skills
+
+
 def test_shipped_skill_relative_links_resolve():
     import re
 
-    skill_dir = PKG.parent / "plugin" / "skills" / "cpersona-memory"
-    skill = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
-    targets = [
-        m.group(1)
-        for m in re.finditer(r"\]\(([^)#:]+\.md)\)", skill)
-        if not m.group(1).startswith(("http", "/"))
-    ]
-    assert targets, "gate collapsed — no relative links found in the shipped skill"
-    broken = sorted(t for t in targets if not (skill_dir / t).is_file())
+    targets = []
+    for skill_dir in _shipped_skill_dirs():
+        skill = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        targets += [
+            (skill_dir, m.group(1))
+            for m in re.finditer(r"\]\(([^)#:]+\.md)\)", skill)
+            if not m.group(1).startswith(("http", "/"))
+        ]
+    assert targets, "gate collapsed — no relative links found in the shipped skills"
+    broken = sorted(f"{d.name}/{t}" for d, t in targets if not (d / t).is_file())
     assert not broken, (
-        "the shipped agent skill links to files that do not exist beside it, so a reader "
+        "a shipped agent skill links to files that do not exist beside it, so a reader "
         f"following them lands nowhere: {broken}"
     )
+
+
+# Gate 10c: every shipped skill's frontmatter stays inside the limits the skill format
+# documents (name: at most 64 characters, lowercase letters, digits and hyphens, no
+# reserved words; description: non-empty, at most 1,024 characters, no XML tags).
+# Only name and description reach the agent before a skill loads, so a description past
+# the limit, or a name the host rejects, is a skill that is never chosen — and no other
+# gate reads the frontmatter.
+def test_shipped_skill_frontmatter_is_within_the_documented_limits():
+    import re
+
+    for skill_dir in _shipped_skill_dirs():
+        text = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert text.startswith("---\n"), skill_dir.name
+        frontmatter = text.split("---\n", 2)[1]
+        name = re.search(r"^name:\s*(\S+)\s*$", frontmatter, re.M).group(1)
+        folded = re.search(r"^description:\s*>-\n((?:[ ]{2}.*\n?)+)", frontmatter, re.M)
+        assert folded, f"{skill_dir.name}: description is not the folded block this gate reads"
+        description = " ".join(line.strip() for line in folded.group(1).splitlines())
+        assert name == skill_dir.name, (name, skill_dir.name)
+        assert len(name) <= 64 and re.fullmatch(r"[a-z0-9-]+", name), name
+        assert not re.search(r"anthropic|claude", name), name
+        assert description, skill_dir.name
+        assert len(description) <= 1024, (skill_dir.name, len(description))
+        assert not re.search(r"<[A-Za-z/][^>]*>", description), skill_dir.name
 
 
 # --------------------------------------------------------------------------------------
@@ -1295,7 +1361,11 @@ def test_excluded_vendored_modules_are_unreachable():
 
     reachable = set()
     frontier = set()
-    for path in sorted(PKG.glob("*.py")):
+    # bug-841: recursive, so subpackages such as cpersona/dashboard/ are roots too. The
+    # vendored tree is not a root: its modules count only when reached from cpersona.
+    for path in sorted(PKG.rglob("*.py")):
+        if vendored_dir in path.parents:
+            continue
         frontier |= _vendored_refs(path) & modules
     frontier |= _vendored_refs(vendored_dir / "__init__.py") & modules
     while frontier:
@@ -1429,12 +1499,24 @@ def _collect_enqueue_calls(tree):
 _QUEUE_PRODUCERS = {"nodes.py", "blocks.py", "block_index.py"}
 
 
+def _iter_package_files():
+    """Every shipped module, sub-packages included (cpersona/dashboard/ is in the wheel)."""
+    return sorted(PKG.rglob("*.py"))
+
+
 def test_background_queue_has_only_the_documented_producers():
     """Gate: the package enqueues only from the producers the docs name."""
     hits = []
-    for path in _iter_module_files():
+    scanned = _iter_package_files()
+    # A scan of the top level alone never opens the dashboard sub-package, so an
+    # enqueue() wired in there would leave the page's claim false and this gate green.
+    assert PKG / "dashboard" / "store.py" in scanned, "the scan does not reach sub-packages"
+    for path in scanned:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        hits.extend((path.name, lineno) for lineno in _collect_enqueue_calls(tree))
+        # The relative path, not the bare name: a sub-package module named nodes.py is
+        # not the documented producer.
+        name = path.relative_to(PKG).as_posix()
+        hits.extend((name, lineno) for lineno in _collect_enqueue_calls(tree))
 
     undocumented = [f"{name}:{lineno}" for name, lineno in hits if name not in _QUEUE_PRODUCERS]
     assert not undocumented, (
@@ -1516,6 +1598,11 @@ def _iter_shipped_files():
     """Package modules plus the vendored client the contract sentence names."""
     yield from _iter_module_files()
     yield from sorted(_VENDORED.rglob("*.py"))
+    # Sub-packages ship too: a dashboard module that read `dimensions` would break the
+    # same third-party backend as a top-level one.
+    yield from (
+        p for p in _iter_package_files() if p.parent != PKG and _VENDORED not in p.parents
+    )
 
 
 def _collect_dimensions_reads(tree):
@@ -1543,9 +1630,16 @@ def _collect_dimensions_reads(tree):
 def test_embed_response_dimensions_is_never_read():
     """Gate: nothing shipped reads `dimensions` off an embedding response."""
     hits = []
-    for path in _iter_shipped_files():
+    scanned = list(_iter_shipped_files())
+    # Without the dashboard in the scan, a read there leaves the published contract
+    # false while this gate stays green.
+    assert PKG / "dashboard" / "store.py" in scanned, "the scan does not reach sub-packages"
+    for path in scanned:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        hits.extend(f"{path.name}:{lineno}" for lineno in _collect_dimensions_reads(tree))
+        hits.extend(
+            f"{path.relative_to(PKG).as_posix()}:{lineno}"
+            for lineno in _collect_dimensions_reads(tree)
+        )
 
     assert not hits, (
         f"{_EMBED_CONTRACT_DOC} tells backend authors that `dimensions` is ignored and a "
@@ -2054,10 +2148,30 @@ def test_built_pages_map_to_their_published_urls(tmp_path):
     assert urls_no_slash == urls
 
 
-def test_an_empty_site_is_not_agreement(tmp_path):
+def test_an_empty_site_is_not_agreement(tmp_path, monkeypatch, capsys):
     """Comparing nothing must fail, not pass — the vacuous-green class."""
     live = _docs_live_module()
     assert live.page_urls(tmp_path, "https://example.test/") == []
+
+    # A tree that declares a line to compare but holds no page for it. Without its own
+    # check, the run compares zero pages, finds no difference, and reports OK.
+    (tmp_path / live.MANIFEST_NAME).write_text(
+        '{"current": "2.5", "versions": [{"id": "2.5"}]}', encoding="utf-8"
+    )
+    fetched = []
+
+    def fake_fetch(url):
+        fetched.append(url)
+        # No manifest on the site: every declared line is compared strictly.
+        return None, "HTTP 404"
+
+    monkeypatch.setattr(live, "fetch", fake_fetch)
+    rc = live.main(["--site", str(tmp_path), "--base", "https://example.test/"])
+    out, err = capsys.readouterr()
+    assert fetched == [f"https://example.test/{live.MANIFEST_NAME}"]
+    assert rc == 2, f"an empty comparison exited {rc}:\n{out}\n{err}"
+    assert "no pages for line(s) 2.5" in err
+    assert "docs live check: OK" not in out
 
 
 def test_a_page_the_site_does_not_have_is_missing_not_unreachable(tmp_path):
@@ -2621,7 +2735,7 @@ def _fileperms_seam_files(root=None):
         yield path
 
 
-def test_no_caller_creates_a_file_at_the_ambient_umask():
+def test_no_caller_creates_a_file_at_the_ambient_umask(tmp_path, monkeypatch):
     hits = []
     for path in _fileperms_seam_files():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -2645,6 +2759,37 @@ def test_no_caller_creates_a_file_at_the_ambient_umask():
         assert hasattr(seam, name), (
             f"cpersona/{_FILEPERMS_SEAM} no longer provides {name}; re-read the seam "
             "instead of deleting this gate"
+        )
+
+    # The scan above cannot see a file that SQLite brings into existence: a
+    # sqlite3.connect on a new path is not a spelling it flags, so a writer that
+    # stops pre-creating its database stays green there while the file lands at
+    # 0o644. The recall log opens a SQLite file of its own by name, so it is driven
+    # for real under the default umask and its file mode is read back.
+    if os.name == "posix":
+        import stat
+
+        from cpersona import config, recall_log
+
+        monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "store.db"))
+        log = pathlib.Path(recall_log.log_path())
+        assert not log.exists()
+
+        previous = os.umask(0o022)
+        try:
+            written = recall_log.write(
+                tool="recall", agent_id="gate", project_id=None, channel="", deep=False,
+                query="q", args={}, returned=[], ms=1.0, trace={},
+            )
+        finally:
+            os.umask(previous)
+
+        # A write that failed would leave no file, and the mode below would be unread.
+        assert written is True, "the recall log write itself failed; no mode was measured"
+        mode = stat.S_IMODE(log.stat().st_mode)
+        assert mode == 0o600, (
+            f"the recall log was created at {oct(mode)} under umask 022; it carries "
+            "every query this server answered and must be owner-only"
         )
 
 

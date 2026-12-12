@@ -156,7 +156,10 @@ memory.
 
 **Standalone.** `declare_associations` takes the same object plus an optional
 `anchor_ref`, for declarations made after the fact or from the dashboard, and
-`retract` — a list of relation ids and mention pairs to remove. Retraction is
+`retract` — a list of relation ids and mention pairs to remove. An `anchor_ref`
+that is not a record of the agent is reported in `dropped`, and the declaration
+is recorded without an anchor; declaring it again with a correct one adds a
+second relation, since the anchor is part of a relation's key. Retraction is
 the only way a declaration leaves the store; there is no automatic expiry, and
 a wrong declaration stays wrong until retracted.
 
@@ -344,7 +347,13 @@ has a test and a mutation that turns it red.
   binds, expansion stops at that hop and keeps the entities the most recently
   declared relations reached, the order the cut already uses; the relations
   past it are left unfollowed and reported as `max_hops` is in
-  `bounds.omitted`. Below it nothing changes.
+  `bounds.omitted`. Below it nothing changes. The relations read are bounded
+  too, because one pair of entities can carry any number of them: one walk or
+  traverse keeps at most 1,024 relation rows, the most recently declared first
+  and closer hops before farther ones. Its query reads at most one row more,
+  which tells a cut from a read that fits exactly. Where that binds, the
+  relations left unread are reported the same way, and traverse lists only the
+  relations it kept.
 - **`why` and independence.** A row a declared relation bundled carries
   `why: "relation:<predicate>"` and no `hops`; a row the walk reached carries
   the same with `hops`. A cluster a relation formed has

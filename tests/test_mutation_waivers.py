@@ -85,8 +85,22 @@ def test_verify_flags_malformed_shapes(tmp_path):
         _waiver(id="w5", approved_by="claude"),                               # forged approval
         {"id": "w6"},                                                          # missing fields
     ]}
-    kinds = _kinds(mw.verify(tmp_path, reg, date(2026, 7, 24)))
+    problems = mw.verify(tmp_path, reg, date(2026, 7, 24))
+    kinds = _kinds(problems)
     assert {"bad_operator", "wildcard_location", "bad_classification", "bad_approval", "missing_field"} <= kinds
+    # Each malformed entry must be flagged on its own id, as a hard problem. The kind
+    # set alone is satisfied by any one entry: w2 and w3 both report
+    # wildcard_location, so a verifier that let file-wide waivers (no definition)
+    # or wildcard file paths through would still pass on the other entry's finding.
+    flagged = {(p["id"], p["kind"], p["severity"]) for p in problems}
+    assert {
+        ("w1", "bad_operator", "hard"),
+        ("w2", "wildcard_location", "hard"),
+        ("w3", "wildcard_location", "hard"),
+        ("w4", "bad_classification", "hard"),
+        ("w5", "bad_approval", "hard"),
+        ("w6", "missing_field", "hard"),
+    } <= flagged
 
 
 def test_verify_detects_duplicates(tmp_path):
@@ -150,7 +164,10 @@ def test_shipped_example_is_pending_and_matches_live_code():
     reg = mw.load_registry()
     w = next(x for x in reg["waivers"] if x["id"] == "waiver-001")
     assert w["approved_by"] is None
-    assert mw.active_waivers(REPO, reg, date.today()) == {}
+    # Judged on the day it was filed, inside its re-verification window, so the
+    # check still bites now that the window has passed. Other waivers may be
+    # approved and active; only this one must not be.
+    assert w["fingerprint"] not in mw.active_waivers(REPO, reg, date.fromisoformat(w["created"]))
 
     live_fp, live_cch = mw.survivor_fingerprint(
         REPO, w["location"]["file"], w["location"]["definition"], w["operator"], w["location"]["line_hint"]

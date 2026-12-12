@@ -197,6 +197,38 @@ def test_only_review_builds_cancel_a_publish_that_is_already_running():
     assert "pull_request" in match.group("value"), (
         f"cancel-in-progress is {match.group('value')!r}: publishes cancel each other again"
     )
+    # Naming pull_request is not enough: the comparison has to be an equality, so
+    # that it is true only for a review build. Negated, or compared against any
+    # other event, the value still mentions pull_request while every publish is
+    # free to kill the deploy that is already running.
+    assert re.fullmatch(
+        r"\$\{\{\s*github\.event_name\s*==\s*(['\"])pull_request\1\s*\}\}\s*",
+        match.group("value"),
+    ), (
+        f"cancel-in-progress is {match.group('value')!r}: it is not true for exactly the "
+        f"review builds, so a publish can cancel one that has started"
+    )
+    # The first setting is the workflow's own, but a job can carry a concurrency
+    # block of its own, in block or flow style. A deploy job that cancels in
+    # progress kills the running deploy while the workflow-level value above still
+    # reads correctly, so every cancel-in-progress in the file has to be the same
+    # review-only equality.
+    settings = [
+        found.group("value")
+        for line in text.splitlines()
+        if not line.lstrip().startswith("#")
+        for found in re.finditer(
+            r"cancel-in-progress:\s*(?P<value>\$\{\{.*?\}\}|[^,}\s]+)", line
+        )
+    ]
+    assert settings, "no cancel-in-progress setting was read from the workflow"
+    for value in settings:
+        assert re.fullmatch(
+            r"\$\{\{\s*github\.event_name\s*==\s*(['\"])pull_request\1\s*\}\}", value
+        ), (
+            f"a concurrency block sets cancel-in-progress to {value!r}: the jobs under it "
+            f"can cancel a publish that has started"
+        )
 
 
 def test_the_version_list_marks_the_build_it_is_for():
@@ -359,6 +391,21 @@ def test_the_copied_language_selector_keeps_what_the_routing_reads():
         assert read_back in main, (
             f"main.html no longer reads {read_back}: this pin is watching the wrong pair"
         )
+    # The two halves have to sit on the same link. The version rows also carry
+    # class="md-select__link", so the file-wide check above stays green when the
+    # language links lose it -- and then a click on a language is no longer an
+    # .md-select__link, its hreflang is never read, and the choice is forgotten.
+    language_links = [tag for tag in re.findall(r"<a\b[^>]*>", partial) if 'hreflang="' in tag]
+    assert language_links, "the copied language selector renders no link carrying hreflang"
+    for tag in language_links:
+        # Bounded on both sides of a whole attribute name: `\b` also matches inside
+        # data-class="...", which the routing's .md-select__link selector never
+        # reads, so a language link renamed that way would still pass.
+        classes = re.search(r'(?<![\w-])class="(?P<names>[^"]*)"', tag)
+        assert classes and "md-select__link" in classes.group("names").split(), (
+            f"the language link {tag!r} is not an .md-select__link: the routing never "
+            f"reads its hreflang, so a reader's choice is not remembered"
+        )
 
 
 def test_the_selector_gate_runs_on_the_tree_the_assembler_writes():
@@ -487,6 +534,17 @@ def test_the_root_must_serve_a_line_the_table_calls_current(tmp_path):
     problems = gate.check_declarations(_map(), "map.json", _written_support(tmp_path, rows))
     assert any("Current tier" in problem for problem in problems), problems
 
+    # The table above has no Current line at all, which is a different report.
+    # Here a Current line exists but the root serves another one: without this
+    # case the gate can stop comparing the root against the Current lines and
+    # every scenario in this test still passes.
+    elsewhere = "| 2.4.x | **Current** | \u2014 | certified | . |\n| 2.5.x | **Candidate** | not yet | \u2014 | . |"
+    misplaced = gate.check_declarations(_map(), "map.json", _written_support(tmp_path, elsewhere))
+    root_reports = [problem for problem in misplaced if "'2.5.x' at its root" in problem]
+    assert len(root_reports) == 1, misplaced
+    assert "2.4.x" in root_reports[0], root_reports
+    assert not any("no line is on the Current tier" in problem for problem in misplaced), misplaced
+
     both = _TWO_LINES + "\n| 2.6.x | **Current** | not yet | — | . |"
     relaxed = gate.check_declarations(
         _map(lines_without_docs=[
@@ -497,6 +555,52 @@ def test_the_root_must_serve_a_line_the_table_calls_current(tmp_path):
         _written_support(tmp_path, both),
     )
     assert relaxed == [], relaxed
+
+
+def test_a_title_naming_another_line_is_reported(tmp_path):
+    """The id is the path a line is served under; the title is what a reader sees.
+
+    Every map elsewhere in this file pairs each id with its own title, so a gate
+    that stopped comparing the two would still pass all of them while the site
+    served one line under another line's label.
+    """
+    gate = _version_map_gate()
+    problems = gate.check_declarations(
+        _map(versions=[
+            {"id": "2.5", "title": "2.5.x", "branch": "master"},
+            {"id": "2.6", "title": "3.0.x", "branch": "2.6.x"},
+        ]),
+        "map.json",
+        _written_support(tmp_path, _TWO_LINES),
+    )
+    titled = [problem for problem in problems if "is titled" in problem]
+    # Exactly the mislabelled line: the matching pair beside it is not a report,
+    # and the report says which id carries which title, not just both values.
+    assert len(titled) == 1, problems
+    assert "line '2.6' is titled '3.0.x'" in titled[0], titled
+
+
+def test_a_published_line_missing_from_the_support_table_is_reported(tmp_path):
+    """A line on the site that the support policy does not mention is reported.
+
+    Every other map given to the gate here publishes only 2.5.x, which the table
+    always lists, so without this case the gate could stop looking the published
+    titles up in the table and nothing would notice.
+    """
+    gate = _version_map_gate()
+    problems = gate.check_declarations(
+        _map(versions=[
+            {"id": "2.5", "title": "2.5.x", "branch": "master"},
+            {"id": "2.6", "title": "2.6.x", "branch": "2.6.x"},
+        ]),
+        "map.json",
+        _written_support(tmp_path, _TWO_LINES),
+    )
+    unlisted = [problem for problem in problems if "has no row for it" in problem]
+    # Only the line the table lacks: 2.5.x has its row, and reporting it too
+    # would mean the lookup no longer reads the table at all.
+    assert len(unlisted) == 1, problems
+    assert "'2.6.x'" in unlisted[0], unlisted
 
 
 def test_a_line_cannot_be_published_and_excused_at_once(tmp_path):

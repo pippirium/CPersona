@@ -6,7 +6,7 @@
 > wins.
 
 CPersona is an [MCP](https://modelcontextprotocol.io/) server. You install it,
-point an MCP client at it, and the client's agent gains `store` / `recall`
+point an MCP client at it, and the client's agent gains `store` / `reconstruct`
 tools that survive across sessions. Nothing else in your stack changes.
 
 ## Let your agent set it up
@@ -24,7 +24,12 @@ The rest of this page is the same setup, step by step, for doing it yourself.
 
 For doing the setup yourself:
 
-- **Python 3.11+**
+- **Python 3.11+** whose `sqlite3` module links **SQLite 3.34 or later**: the
+  full-text index uses the FTS5 trigram tokenizer, which first shipped in
+  SQLite 3.34. Check with `python3 -c "import sqlite3; print(sqlite3.sqlite_version)"`.
+  On an older SQLite the first start stops with `no such tokenizer: trigram`;
+  `CPERSONA_FTS_ENABLED=false` skips that index, and recall then has no keyword
+  channel
 - **[uv](https://docs.astral.sh/uv/)** for the one-command path (optional —
   `pip` works too)
 - An MCP client: Claude Desktop, Claude Code, Codex CLI, Cursor, VS Code, or
@@ -37,8 +42,14 @@ one plugin, `cpersona`, carries the
 [Agent Skill](https://github.com/Cloto-dev/cpersona/tree/master/plugin/skills/cpersona-memory),
 which walks the agent through the installation and then teaches it *when* to
 store, recall, and archive, and three hooks that remind it at the moments it
-tends not to (below). The plugin does not include the server: you connect that
-in step 3 as usual, so the tool names are the same however you install.
+tends not to (below). It also carries a second skill,
+[cpersona-onboarding](https://github.com/Cloto-dev/cpersona/tree/master/plugin/skills/cpersona-onboarding),
+for when you already keep memories somewhere else — a chat assistant's memory,
+a `MEMORY.md`, an Obsidian vault, another memory server: say *"Bring my memories
+into CPersona."* and it finds them, shows a plan, and moves or indexes them
+without touching the originals. The plugin does not include the server: you
+connect that in step 3 as usual, so the tool names are the same however you
+install.
 
 Claude Code (2.1.275 or later):
 
@@ -100,16 +111,17 @@ off with `CPERSONA_HOOKS_DISABLE`. Hooks and settings that name the tools
 (`mcp__cpersona__*`) keep working either way: the plugin does not bundle the
 server, so the tool names do not change.
 
-The skill also ships on its own, without the hooks, for other clients or for
-copying by hand:
+The two skills also ship on their own, without the hooks, for other clients or
+for copying by hand:
 
 ```bash
-# Installed from PyPI? The skill ships inside the wheel — no clone needed:
-python -c "import cpersona,pathlib,shutil; s=pathlib.Path(cpersona.__file__).parent/'skills'/'cpersona-memory'; shutil.copytree(s, pathlib.Path.home()/'.claude/skills/cpersona-memory', dirs_exist_ok=True)"
+# Installed from PyPI? The skills ship inside the wheel — no clone needed:
+python -c "import cpersona,pathlib,shutil; d=pathlib.Path(cpersona.__file__).parent/'skills'; [shutil.copytree(d/n, pathlib.Path.home()/'.claude/skills'/n, dirs_exist_ok=True) for n in ('cpersona-memory','cpersona-onboarding')]"
 
 # Running via uvx (isolated environment), or not installed yet:
-git clone --depth 1 https://github.com/Cloto-dev/cpersona.git /tmp/cpersona
-mkdir -p ~/.claude/skills && cp -r /tmp/cpersona/plugin/skills/cpersona-memory ~/.claude/skills/
+d=$(mktemp -d)  # a new folder only you can use, not a fixed name in /tmp
+git clone --depth 1 https://github.com/Cloto-dev/cpersona.git "$d/cpersona" &&
+  mkdir -p ~/.claude/skills && cp -r "$d/cpersona/plugin/skills/cpersona-memory" "$d/cpersona/plugin/skills/cpersona-onboarding" ~/.claude/skills/
 ```
 
 The manual steps below are for every other client, and for anyone who prefers
@@ -147,12 +159,12 @@ cd cpersona
 docker build -t cpersona .
 
 docker volume create cpersona-data
-docker run -d --name cpersona -p 8402:8402 \
+docker run -d --name cpersona -p 127.0.0.1:8402:8402 \
   -e CPERSONA_AUTH_TOKEN="$(openssl rand -hex 32)" \
   -v cpersona-data:/data cpersona
 ```
 
-No image is published, so you build it yourself. Three things to know before
+No image is published, so you build it yourself. Four things to know before
 you run it:
 
 - **It serves the Streamable HTTP transport**, on 8402. To run the stdio
@@ -162,6 +174,11 @@ you run it:
 - **It will not start without `CPERSONA_AUTH_TOKEN`.** A published container
   port forwards to whatever the process bound inside it, so binding inside the
   container does not keep the outside out.
+- **The port is published on 127.0.0.1 only, and it is plain HTTP.** The
+  bearer token on every request, and every memory in the requests and answers,
+  would cross the network as they are. To reach the server from another
+  machine, put a TLS-terminating reverse proxy in front of the port and point
+  clients at the proxy's `https://` address.
 - **Your memory lives on the volume, not in the container.** The database goes
   in `/data`. Mount nothing there and every memory is lost when the container
   is replaced. A named volume (above) works as shown. A bind-mounted host
@@ -181,19 +198,22 @@ to each other, so vector search works without a second setup:
 
 ```bash
 export CPERSONA_AUTH_TOKEN=$(openssl rand -hex 32)
-docker compose run --rm embedding cembedding-download-model --model jina-v5-nano
+docker compose run --rm embedding cembedding-download-model --model bge-m3
 docker compose up -d
 ```
 
 Do not skip the middle line. Without it, the embedding server downloads its
-weights — around 800 MB — on the first request, while the port is already
+weights — around 550 MB — on the first request, while the port is already
 accepting connections it cannot answer. Fetching them once into the volume
 turns a timeout you would have to diagnose into a step you can watch.
 
-The embedding port is not published. CPersona reaches it over the network
-compose creates, and nothing else needs to. Both images are built locally, and
-the embedding server is pinned to a revision, so a later build gives you the
-same pair.
+CPersona's port is published on 127.0.0.1 only, because the server speaks
+plain HTTP: to reach it from another machine, put a TLS-terminating reverse
+proxy in front of it rather than publishing the port wider. The embedding
+port is not published at all. CPersona reaches it over the network compose
+creates, and nothing else needs to. Both images are built locally, and the
+embedding server is pinned to a revision, so a later build gives you the same
+pair.
 
 Your memories are on the `cpersona-data` volume and the model on
 `embedding-model`; `docker compose down` leaves both, `down -v` deletes them.
@@ -269,21 +289,30 @@ Three requirements are easy to miss. Each one degrades ranking silently:
 
 ### The reference server
 
-[CEmbedding](https://github.com/Cloto-dev/CEmbedding) (MIT) runs jina-v5-nano
+[CEmbedding](https://github.com/Cloto-dev/CEmbedding) (MIT) runs bge-m3
 on-device (CPU) and exposes exactly this endpoint:
 
 ```bash
 # Download the model into ./data/models
-uvx --from "cembedding[onnx]" cembedding-download-model --model jina-v5-nano
+uvx --from "cembedding[onnx]" cembedding-download-model --model bge-m3
 
 # Run the server (it reads ./data/models from the current directory)
-EMBEDDING_PROVIDER=onnx_jina_v5_nano uvx --from "cembedding[onnx]" cembedding
+EMBEDDING_PROVIDER=onnx_bge_m3 uvx --from "cembedding[onnx]" cembedding
 ```
 
 Or put it on your PATH with `pip install "cembedding[onnx]"` and run
-`cembedding-download-model --model jina-v5-nano`, then `cembedding`. From a
-source checkout the same two steps are `python -m cembedding.download_model
---model jina-v5-nano` and `python -m cembedding`.
+`cembedding-download-model --model bge-m3`, then
+`EMBEDDING_PROVIDER=onnx_bge_m3 cembedding`. From a source checkout the same two
+steps are `python -m cembedding.download_model --model bge-m3` and
+`EMBEDDING_PROVIDER=onnx_bge_m3 python -m cembedding`. Name the provider every
+time: a server started without it serves a different model from the one just
+downloaded.
+
+`onnx_bge_m3` loads the int8 ONNX conversion of bge-m3
+([Xenova/bge-m3](https://huggingface.co/Xenova/bge-m3), about 550 MB, 1024
+dimensions). On Apple Silicon, `mlx_bge_m3` and `auto_bge_m3` run bge-m3 through
+MLX at fp16, which is faster; their vectors differ from the ONNX ones, so keep
+one store on one of the two.
 
 Either way you should see
 `HTTP embedding endpoint started on http://127.0.0.1:8401/embed`. Verify it
@@ -294,10 +323,6 @@ curl -s http://127.0.0.1:8401/embed \
   -H 'content-type: application/json' \
   -d '{"texts":["hello world"]}' | head -c 200
 ```
-
-CPersona's defaults are tuned against jina-v5-nano (768 dimensions). Any other
-server satisfying the contract works. Models with published measurements are
-listed in [`benchmarks/`](https://github.com/Cloto-dev/cpersona/blob/master/benchmarks/README.md).
 
 CPersona only needs the URL. But **how you supervise the reference server
 matters**, and the obvious way does not work.
@@ -320,6 +345,40 @@ cembedding'`. In a terminal, the terminal already does this.
 cleanly. But it serves the MCP endpoint **instead of** REST `/embed`, so it is
 not an option for CPersona's `http` mode, which posts to `/embed`.
 
+### Which model { #which-model }
+
+bge-m3 is the recommended model: it is MIT-licensed and multilingual. Up to
+2.6.16 these pages recommended jina-v5-nano, whose license
+([CC BY-NC 4.0](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano-retrieval))
+does not allow commercial use. The change is about the license; no accuracy
+difference between the two is claimed.
+
+On a small machine, all-MiniLM-L6-v2 (`--model miniml`,
+`EMBEDDING_PROVIDER=onnx_miniml`; Apache 2.0, 384 dimensions) is much smaller,
+but it is an English-only model.
+
+CPersona calibrates its recall thresholds per store, against the model you
+connect, and recalibrates at startup when the stored vectors' dimension changes.
+Any other server satisfying the contract works. Models with published
+measurements are listed in
+[`benchmarks/`](https://github.com/Cloto-dev/cpersona/blob/master/benchmarks/README.md).
+
+### Moving a store from jina-v5-nano { #moving-from-jina }
+
+jina-v5-nano's vectors (768 dimensions) cannot be compared with bge-m3's (1024).
+Nothing switches on its own: a store keeps using whatever server its URL names.
+To move one:
+
+1. Start the bge-m3 server as above, point `CPERSONA_EMBEDDING_URL` at it, and
+   restart CPersona.
+2. Run `check_health(fix=true)`. It reports `embedding_dimension_mismatch`,
+   clears the 768-dimension vectors, and re-embeds those rows with bge-m3, up to
+   `CPERSONA_REEMBED_ROW_CAP` (5,000) rows per table per run. Run it again until
+   it reports no row without an embedding.
+3. Run `calibrate_threshold`.
+
+Until a row is re-embedded, recall reaches it by keyword search only.
+
 ## 3. Register CPersona with your MCP client
 
 Every client launches the same process: command `uvx`, argument `cpersona`,
@@ -328,7 +387,8 @@ what they call the keys.
 
 Pick an absolute `CPERSONA_DB_PATH` first. The examples use
 `/home/you/.claude/cpersona.db` because that directory already exists for
-Claude users, but any absolute path works.
+Claude users, but any absolute path works. Write it out in full: `~` and
+`$HOME` are not expanded, because the client starts the server without a shell.
 
 | Client | Where the entry goes | Shape | Checked here |
 | --- | --- | --- | --- |
@@ -467,13 +527,20 @@ the session boundary is the whole point:
 >
 > …then, in a fresh session: "What did I tell you about the deploy runbook?"
 
+A new install shows the agent six tools and three gateways, and every other
+tool on this page is an operation of a gateway under the same name:
+`check_health` is `read_ops(op="check_health", args={...})`, and the repair is
+`repair_health` under `destructive_ops`. A store that was already in use keeps
+the full list. [`CPERSONA_TOOL_SURFACE`](configuration.md#core-settings)
+chooses.
+
 Two checks worth running once the corpus is real:
 
 - `check_health` — the registry-driven health check. `status` is the verdict;
   issues are severity-tagged (`critical` / `warn` / `info`), and
   `check_health(fix=true)` repairs the mechanical ones.
-- Watch recall responses for an `advisory` field. It means vector search is
-  not contributing. The severity says why: a `hint` means embeddings are
+- Watch `reconstruct` and `recall` responses for an `advisory` field. It means
+  vector search is not contributing. The severity says why: a `hint` means embeddings are
   unconfigured (`mode=none`), and a fault means a configured endpoint stopped
   answering. See
   [detecting a dead embedding server](operations.md#detecting-a-dead-embedding-server).
@@ -507,13 +574,14 @@ standard](CLAUDE_MD_POLICY_STANDARD.md). The block itself is maintained in the
 skill, and this copy is checked against it in CI.
 
 ```markdown
-<!-- BEGIN cpersona-policy v5 (managed by the cpersona-memory skill; re-run the skill to update) -->
+<!-- BEGIN cpersona-policy v6 (managed by the cpersona-memory skill; re-run the skill to update) -->
 ## CPersona memory policy
 
-Use the CPersona MCP tools proactively with `agent_id="<AGENT_ID>"` — never wait to be asked.
+Use the CPersona MCP tools proactively with `agent_id="<AGENT_ID>"` — never wait to be asked. A tool
+your list does not show is an operation of `read_ops`, `write_ops` or `destructive_ops`, same name.
 
 **Session start** → `reconstruct(agent_id, query="<opening-topic keywords>")` before the first
-substantive action; with no topic yet, `recall(agent_id, query="", limit=10)` for the latest.
+substantive action; with no topic yet, `query=""` returns the latest memories, newest first.
 `deep=true` when the first pass comes back thin. Skip only for trivial one-shot questions.
 
 **Answering from memory** → `reconstruct(agent_id, query)`, not `recall`: 10 items by default, each
@@ -534,8 +602,8 @@ turns>, summary=…, keywords=…, resolved=…)`, computing `summary` and `keyw
 **"Don't save this" / benchmark sessions** → `pause_persistence(ttl_seconds=1800)`;
 `resume_persistence()` (or TTL expiry) restores. Reads still answer, minus the writes inside them.
 
-**Degraded mode** — if a `recall` response carries an `advisory` field, surface it to the user
-and follow its runbook. Never quietly serve keyword-only recall.
+**Degraded mode** — if a `reconstruct` or `recall` response carries an `advisory` field, surface it
+to the user and follow its runbook. Never quietly serve keyword-only recall.
 
 **Quality** — recall feels off → `set_recall_precision` (strict/balanced/lenient), the one policy
 knob; after large corpus changes `calibrate_threshold(agent_id)`; monthly `check_health(agent_id, fix=true)`.
@@ -543,9 +611,8 @@ knob; after large corpus changes `calibrate_threshold(agent_id)`; monthly `check
 **If this client keeps a memory file that loads every session** (Claude Code's `MEMORY.md`), use it
 as the deterministic index over this store: one line per memory — `- <slug> — <the sentence that
 changes behaviour>` — with the body stored here under the id `memory-index:<slug>` and content
-starting `[<slug>]`, so a line tells you what to `recall`. Recall is ranked and may not surface a
-memory; the index always arrives. Its size cap fails **silently** when exceeded, so consolidate at
-80%, not at the limit. Never migrate existing memories into this store without asking first.
+starting `[<slug>]`, so a line tells you what to `recall`. Its size cap fails **silently** when
+exceeded, so consolidate at 80%. Never migrate existing memories into this store without asking.
 
 Details, setup, and troubleshooting: the `cpersona-memory` skill.
 <!-- END cpersona-policy -->

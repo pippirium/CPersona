@@ -37,22 +37,31 @@ benchmark harness, keeps it.
 The trace carries no stored text: references, ranks, scores and reasons only.
 What a trace may contain when it leaves the machine is decided separately.
 
-### 1.2 Shape (`trace_version` 1)
+A caller whose grant does not reach every agent (an ACL client without `*`,
+and every per-subject client) receives no figure that is counted over the
+whole store: the full-text index, the block change log and the block index
+file are shared by every agent, so what they produce moves when another agent
+writes. The `arms`, `keyword_ranking` and `block_source` rows below say what
+is left out. A caller that reads every agent receives the whole trace, as does
+every caller of a server without ACL.
+
+### 1.2 Shape (`trace_version` 2)
 
 | Field | Content |
 | --- | --- |
-| `trace_version` | `1`. Raised only when an existing field changes meaning; adding a field does not raise it |
+| `trace_version` | `2`. Raised only when an existing field changes meaning; adding a field does not raise it. 2 cut the numbers to 4 significant digits, moved each signal's threshold into `gate.thresholds`, and left `providers.slots` out for the built-in set |
 | `policy` | `{scoring, process}`: the scoring version and the recall-process policy the call ran under (`single-pass-v0` without a cue, `cued-v0.3` with one; `cued-v0.2` before §2.11, `cued-v0.1` before §2.10, `cued-v0` before §2.8) |
 | `server_version` | The version that answered |
+| `providers` | `digest` of the provider set the call ran with, and its `slots` (each slot's provider, role, contract and policy) only when the set is not the built-in one |
 | `scope` | `agent_id`, `project_id`, `channel`, `source_id` as resolved |
 | `request` | `limit`, the recall depth, `deep`, the fusion mode, the confidence ordering, the prior's settings, whether the episode penalty is on, and the `time_cue` when given |
 | `config` | Embedding mode and model, scan window, reach and far-list limit, and whether the fused gate and autocut are enabled |
-| `arms` | Per retrieval arm (near vector, far vector, episode full text, memory keyword, block, and the cue arm): `{ref, rank, raw}` up to the depth |
-| `keyword_ranking` | Present when the memory keyword arm was asked for its order only (the rrf and cascade fusions): per call, how many of the query's phrases sat at bm25's idf floor and were left out of the ranking (`left_out` of `phrases`), the `bound` leaving them out cannot move a score by, and whether the rows were ranked on the rest (`rare`) or on the whole expression (`whole`). After `rare` the rows and their order are the whole expression's, and the arm's `raw` scores are the rest's, lower by less than the bound |
-| `block_source` | Present when the block arm ran: where its examined rows came from. `file` (the block index file, [contract §3.4](BLOCK_CANDIDATES_CONTRACT.md#34-how-the-file-stays-exact)) with `changed_records` and `live_rows`, the records changed since the build and their rows read from SQLite beside it; or `sqlite` with the `reason` the file was not read: `off`, `no_file`, `unusable`, `width`, `no_log`, `logging_off`, `generation`, `newer_than_snapshot`, `pruned`, `schema_changed`, `live_bound`, `unholdable_value`, `error`. The answer is the same either way |
+| `arms` | Per retrieval arm (near vector, far vector, episode full text, memory keyword, block, and the cue arm): `{ref, rank, raw}` up to the depth. The full-text arms (episode full text, memory keyword) leave `raw` out for a caller that does not read every agent: their bm25 takes its weights from how many rows of the whole store hold each phrase |
+| `keyword_ranking` | Present when the memory keyword arm was asked for its order only (the rrf and cascade fusions): per call, how many of the query's phrases sat at bm25's idf floor and were left out of the ranking (`left_out` of `phrases`), the `bound` leaving them out cannot move a score by, and whether the rows were ranked on the rest (`rare`) or on the whole expression (`whole`). After `rare` the rows and their order are the whole expression's, and the arm's `raw` scores are the rest's, lower by less than the bound. Left out for a caller that does not read every agent, because the phrases are counted over the whole store |
+| `block_source` | Present when the block arm ran: where its examined rows came from. `file` (the block index file, [contract §3.4](BLOCK_CANDIDATES_CONTRACT.md#34-how-the-file-stays-exact)) with `changed_records` and `live_rows`, the records changed since the build and their rows read from SQLite beside it; or `sqlite` with the `reason` the file was not read: `off`, `no_file`, `unusable`, `width`, `no_log`, `logging_off`, `generation`, `newer_than_snapshot`, `pruned`, `schema_changed`, `live_bound`, `unholdable_value`, `error`. The answer is the same either way. Left out for a caller that does not read every agent: which read served the arm, and the counts beside it, are decided by the block change log and the block index file, and every agent's writes move both (once the rows read live for the records changed since the build pass their bound, the read goes to SQLite with `live_bound`, and a rebuild starts the counts again) |
 | `fusion` | Per candidate: the fused score and each arm's contribution |
 | `scoring` | The episode penalty's factor and the prior's weight per row, where applied |
-| `gate` | Signal, the calibrated threshold or the heuristic minimum and which one applied (`origin`), the pool size, one decision per candidate (admitted, or dropped with a reason: `below_gate`, `profile_small_pool`, `unscored_volume`), and whether `gate_fallback` fired |
+| `gate` | Signal, the calibrated threshold or the heuristic minimum and which one applied (`origin`), the pool size, one decision per candidate (admitted, or dropped with a reason: `below_gate`, `profile_small_pool`, `unscored_volume`), and whether `gate_fallback` fired. `thresholds` holds each signal's threshold once; a decision carries its own `threshold` only where it differs (the rrf threshold is capped for a row only one retriever ranked), so a decision's threshold is `decision.threshold`, else `thresholds[decision.signal]` |
 | `autocut` | Whether it fired, where it cut, and what it dropped |
 | `order` | The final order before the count cut, and the refs the count cut dropped |
 | `reservation` | Rows admitted by a held seat (block reach, time cue) |
@@ -60,6 +69,8 @@ What a trace may contain when it leaves the machine is decided separately.
 | `suspected` | Failures the loop suspected while it ran, with the stage and the action taken |
 | `coverage` | Which parts of the question the returned records hold: the parts (span and kind), the refs that hold each, and the parts none holds (§1.5) |
 | `timing_ms` | Time per stage |
+
+Every number in the trace keeps 4 significant digits. The verdicts that rest on a comparison (`passed`) and the orders (`rank`, `order`) are recorded as such, so the rounding changes no reading of the trace; it removes digits that cost the caller tokens. Applied to 200 traces logged on a 12,000-row store, version 2 brings their mean size as returned from about 10.2 KB to about 7.7 KB.
 
 ### 1.3 Suspected and confirmed failure codes
 
@@ -77,6 +88,19 @@ is used twice, and the two uses are kept apart:
   arm but ranked below the seats held for it), and the evidence and
   reader codes when it was returned but not used. The tool is
   `benchmarks/recall_trace_confirm.py`.
+- Four codes need what only the caller holds, and the tool assigns them only
+  when the caller passes it. `CAPTURE_MISS` needs the stored text of the
+  answer's records: the record is missing, or the answer did not survive the
+  write. `REPRESENTATION_MISS` also needs where each record's searchable part
+  ends: no arm reached the record, and every place the answer appears lies
+  past that point. `SYSTEM_DEGRADED` needs the caller's record of whether the
+  recall ran degraded, because the response's advisory is given once per
+  episode and so is not a per-call record. `EVIDENCE_NOISE` needs the text
+  shown for each returned record: the answer's record came back with nothing
+  of it in view, where `RECONSTRUCTION_LOSS` is a record in view without the
+  passage that holds the answer. `RECONSTRUCTION_UNSUPPORTED` is not assigned,
+  because a reconstruction only quotes stored text, and `STALE_CONFLICT` needs
+  a judgement of content.
 
 Keeping the two apart makes the loop's own judgement measurable: how often
 did what it suspected match what was confirmed? The history of confirmed

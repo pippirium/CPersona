@@ -17,6 +17,8 @@ import logging
 import os
 import sys
 import threading
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from functools import partial
 from typing import NamedTuple
 
@@ -35,6 +37,47 @@ AUTH_TOKEN = os.environ.get("CPERSONA_AUTH_TOKEN", "")
 # far above what one MCP client has outstanding in practice (an initialize, a
 # few tool calls, the odd notification).
 DEFAULT_MAX_INFLIGHT = 8
+
+
+@dataclass
+class Target:
+    """Where the bridge forwards to.
+
+    The module-level ``REMOTE_URL`` / ``AUTH_TOKEN`` describe a remote server and
+    are the default. The local service relay (cpersona/service.py) passes its own:
+    the service's loopback address and token, the connection header, and
+    ``recover``, awaited once when the service did not take a message -- nothing
+    listens at ``url``, or what answers there refused it unread (401, 503) -- with
+    the token the failed message was sent with. It points ``url`` / ``token`` at
+    the service it finds and returns None when the message can go again there, or
+    returns what the client is told instead (the message is then not sent). An
+    empty ``url`` is a relay that has no service yet: ``recover`` is awaited with
+    ``None`` before each message is sent, until it finds one.
+
+    ``trust_env`` is whether the HTTP client takes a proxy from ``HTTP_PROXY`` /
+    ``ALL_PROXY`` or the system settings. A remote server may well be reached
+    through one; the local service is on this machine, and a proxy would receive
+    its token and every message.
+    """
+
+    url: str
+    token: str
+    headers: dict = field(default_factory=dict)
+    recover: Callable[["Target", str], Awaitable[str | None]] | None = None
+    trust_env: bool = True
+
+
+def _default_target() -> Target:
+    from cpersona import service
+
+    return Target(url=REMOTE_URL, token=AUTH_TOKEN, headers=service.tool_surface_headers())
+
+
+#: What the local service answers a message it did not read with: 401, a token
+#: that is not its own (the port now belongs to another service or program), and
+#: 503, a service that is stopping. Nothing ran, so the message can go to the
+#: service recovery finds.
+UNREAD_STATUSES = frozenset({401, 503})
 
 
 def _max_inflight() -> int:
@@ -202,6 +245,7 @@ async def _forward(
     session: dict,
     out_queue: asyncio.Queue,
     slots=None,
+    target: Target | None = None,
 ):
     """Forward one stdin message to the remote and queue whatever it owes back.
 
@@ -212,20 +256,55 @@ async def _forward(
     JSON-RPC allows several outstanding requests on one connection and the remote
     is stateless, so each message is now its own task.
     """
+    if target is None:
+        target = _default_target()
     try:
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        if AUTH_TOKEN:
-            headers["Authorization"] = f"Bearer {AUTH_TOKEN}"
-        # Read at send time, not at loop time, so a session id established by an
-        # earlier response is picked up by later requests.
-        if session.get("id"):
-            headers["Mcp-Session-Id"] = session["id"]
 
+        def headers_now() -> dict:
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                **target.headers,
+            }
+            if target.token:
+                headers["Authorization"] = f"Bearer {target.token}"
+            # Read at send time, not at loop time, so a session id established by
+            # an earlier response is picked up by later requests.
+            if session.get("id"):
+                headers["Mcp-Session-Id"] = session["id"]
+            return headers
+
+        if not target.url and target.recover is not None:
+            # No service yet: the relay's first attempt found none. Each message
+            # asks again, and one that still finds none is answered with why.
+            refusal = await target.recover(target, None)
+            if refusal is not None:
+                out_queue.put_nowait(_ErrorFor(line, refusal))
+                return
         try:
-            response = await client.post(REMOTE_URL, content=line, headers=headers)
+            # The token this message is sent with: another message's recovery may
+            # point the target at a new service before this one's recovery runs.
+            sent_with = target.token
+            try:
+                response = await client.post(target.url, content=line, headers=headers_now())
+                unread = target.recover is not None and response.status_code in UNREAD_STATUSES
+            except httpx.ConnectError:
+                if target.recover is None:
+                    raise
+                unread = True
+            if unread:
+                # Nothing listens -- the local service stopped (idle, crashed, or the
+                # machine slept through its idle period) -- or what answers refused
+                # the message unread. Nothing ran, so the message can go again once
+                # a service answers -- once, so a service that cannot start reports
+                # instead of looping. Not when recovery says otherwise: a service
+                # started anew holds none of the state the old one had for this
+                # client, which the client is told first.
+                refusal = await target.recover(target, sent_with)
+                if refusal is not None:
+                    out_queue.put_nowait(_ErrorFor(line, refusal))
+                    return
+                response = await client.post(target.url, content=line, headers=headers_now())
         except (httpx.TransportError, httpx.HTTPError) as e:
             # bug-051: catch the whole transport/HTTP hierarchy, not just
             # ConnectError + ReadTimeout. ConnectTimeout/PoolTimeout/WriteTimeout
@@ -285,10 +364,17 @@ async def _forward(
             slots.release()
 
 
-async def main():
+def http_client(target: Target) -> httpx.AsyncClient:
+    """The client the bridge forwards ``target``'s messages with."""
+    return httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0), trust_env=target.trust_env)
+
+
+async def main(target: Target | None = None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s: %(message)s", stream=sys.stderr)
+    if target is None:
+        target = _default_target()
     max_inflight = _max_inflight()
-    logger.info("Proxy starting: %s (max in-flight: %d)", REMOTE_URL, max_inflight)
+    logger.info("Proxy starting: %s (max in-flight: %d)", target.url, max_inflight)
 
     session: dict = {"id": None}
     queue: asyncio.Queue = asyncio.Queue()
@@ -308,7 +394,7 @@ async def main():
     in_flight: set[asyncio.Task] = set()
 
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=300.0)) as client:
+        async with http_client(target) as client:
             while True:
                 line = await queue.get()
                 if line is None:
@@ -322,7 +408,7 @@ async def main():
                     logger.error("stdout writer terminated unexpectedly; shutting down the bridge")
                     break
 
-                task = asyncio.create_task(_forward(client, line, session, out_queue, slots))
+                task = asyncio.create_task(_forward(client, line, session, out_queue, slots, target))
                 in_flight.add(task)
                 task.add_done_callback(in_flight.discard)
 

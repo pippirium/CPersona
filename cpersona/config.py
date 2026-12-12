@@ -133,6 +133,10 @@ def alias_ledger_path() -> str:
 # annotation makes the host confirm the write. Set this for a hardened deployment.
 EXPORT_DIR = os.environ.get("CPERSONA_EXPORT_DIR", "")
 MAX_IMPORT_BYTES = _parse_int("CPERSONA_MAX_IMPORT_BYTES", 104857600)
+# The local service (docs/LOCAL_SERVICE_DESIGN.md) stops after this many minutes
+# with no request and no connected client; the next client starts it again. 0
+# keeps it running until it is stopped.
+SERVICE_IDLE_MINUTES = max(0, _parse_int("CPERSONA_SERVICE_IDLE_MINUTES", 30))
 # bug-085: MAX_MEMORIES is the vector retriever's SCAN WINDOW — how many of the
 # newest rows it fetches and cosine-ranks per recall — not a response size (that
 # is the per-call `limit`, clamped in the handlers). Rows older than the window
@@ -257,7 +261,8 @@ RECALL_DEPTH_FLOOR = max(0, _parse_int("CPERSONA_RECALL_DEPTH_FLOOR", 0))
 RECALL_PROPAGATION_SEAT = _parse_bool("CPERSONA_RECALL_PROPAGATION_SEAT", False)
 
 # 2.6.2: far seats (docs/BINARY_COARSE_SEARCH_DESIGN.md §5, cpersona/far_seats.py).
-# Two places held after the block reservation for records past the scan window
+# Two places held after the block reservation (and after the keyword seat when the
+# call asks for one) for records past the scan window
 # that the coarse search finds by meaning. Off by default: off, the far scan does
 # not run and the recall is the one it was before, bit for bit. On, a recall may
 # return up to two more rows, and they displace none of the rows it returned.
@@ -609,7 +614,11 @@ MAX_METADATA_LENGTH = _parse_int("CPERSONA_MAX_METADATA_LENGTH", 8000)
 # characters spelled out. Like the JSON sidecars, neither is cut to fit -- a
 # shortened key names a different bucket or row -- so a longer value is refused.
 # Fixed rather than configurable: both are published as the schema's maxLength,
-# the same 256 the session key carries.
+# the same 256 the session key carries. agent_id is a key of the same kind:
+# store, archive_episode, update_profile, organize_folders, a declaration through
+# declare_associations and the merge and import targets refuse a longer one
+# (bug-1017, bug-1018). The two history stamps archive_episode keeps take the
+# timestamp bound (bug-1000). These handler bounds are not published in the schemas.
 MAX_KEY_FIELD_LENGTH = 256
 MAX_TIMESTAMP_LENGTH = 64
 
@@ -635,19 +644,16 @@ MAX_TIMESTAMP_LENGTH = 64
 # must not silently enlarge a transport budget.
 HTTP_MAX_BODY_BYTES = _parse_int("CPERSONA_HTTP_MAX_BODY_BYTES", 4194304)
 
-# What happens at the budget, and the honest name for where this line stands.
+# What happens at the budget.
 #
-# `warn` (the default) accounts and reports; the body is still delivered whole.
-# That is the whole of it in 2.5.x, and it is not a half-measure: nobody — us
-# included — knows what an operator's real payload distribution looks like,
-# because until now nothing measured it. A cap that rejects before anyone has
-# seen the distribution is a cap set by guessing. Warning first means the number
-# above can be corrected from evidence while being wrong still costs a log line.
+# `reject` (the default) answers 413 and stops reading. bug-959: under the old
+# default `warn` nothing bounded how much of one request body the shared process
+# held, whatever the caller's grants.
 #
-# `reject` answers 413 and stops reading. It is written, mounted and tested here
-# rather than in the release that turns it on, so that release changes a default
-# instead of adding a code path. `off` disables the accounting entirely.
-HTTP_BODY_LIMIT_MODE = os.environ.get("CPERSONA_HTTP_BODY_LIMIT_MODE", "warn").strip().lower()
+# `warn` accounts and reports, and leaves the refusal to the MCP transport, which
+# is handed the same budget in every mode but `off`. `off` disables the
+# accounting and the transport's limit together.
+HTTP_BODY_LIMIT_MODE = os.environ.get("CPERSONA_HTTP_BODY_LIMIT_MODE", "reject").strip().lower()
 
 # What an `external_context` entry that does not match its declared shape costs.
 #
@@ -721,6 +727,15 @@ LOGICAL_DIRECTORY = _parse_bool("CPERSONA_LOGICAL_DIRECTORY", False)
 # the tables exist either way (schema 21) and stay empty.
 DECLARED_FOLDERS = _parse_bool("CPERSONA_DECLARED_FOLDERS", False)
 
+# Which tools `tools/list` shows (cpersona/tool_surface.py decides, server.py
+# answers). `default` shows the tools a session uses and the gateways that reach
+# the rest; `full` shows every tool by its own name. Unset, a store this version
+# creates gets `default` and a store that was already there keeps `full`, so the
+# instructions written against it keep working. A client's own value, sent by
+# its relay with each request, comes before this process's.
+TOOL_SURFACES = ("default", "full")  # service.TOOL_SURFACES, for the relay, is the same pair
+TOOL_SURFACE = _parse_choice("CPERSONA_TOOL_SURFACE", "", TOOL_SURFACES)
+
 # The open_dashboard tool (2.6.15, on by default): an agent opens the read-only
 # dashboard for the database this process serves and hands its address to the
 # person. Registered only under the stdio transport, where the server runs on the
@@ -730,12 +745,26 @@ DASHBOARD = _parse_bool("CPERSONA_DASHBOARD", True)
 
 # The dashboard over HTTP (2.6.15, off by default): with the dashboard on and the
 # streamable-http transport, open_dashboard returns a link to /dashboard on this
-# server instead. The link works once for two minutes and becomes a session cookie;
-# the page shows only the agents the caller's grants let them read. The public
-# address the link names (scheme and host, as people reach this server) is set by
+# server instead. The link works once within ten minutes and becomes a session
+# cookie that lasts 30 days, renewed while it is used; the page shows only the
+# agents the caller's grants let them read. The public address the link names
+# (scheme and host, as people reach this server) is set by
 # CPERSONA_DASHBOARD_PUBLIC_URL; without it the tool says so instead of guessing.
 DASHBOARD_REMOTE = _parse_bool("CPERSONA_DASHBOARD_REMOTE", False)
 DASHBOARD_PUBLIC_URL = os.environ.get("CPERSONA_DASHBOARD_PUBLIC_URL", "").strip().rstrip("/")
+# The secret dashboard sessions are signed with. Unset, the server makes one in a
+# file beside the store (<name>-dashboard.key, owner-only) on first use; deleting the
+# file, or changing this value, ends every session.
+DASHBOARD_SESSION_KEY = os.environ.get("CPERSONA_DASHBOARD_SESSION_KEY", "")
+# Whether a server notes the database it opens in the list `cpersona dashboard`
+# reads (known_stores.py). Off, nothing is written; a list already there is still read.
+DASHBOARD_STORES = _parse_bool("CPERSONA_DASHBOARD_STORES", True)
+# The recall log (recall_log.py): the trace of each real recall and reconstruct, kept
+# beside the store in <db>.recall-log.db, the newest RECALL_LOG_SIZE rows. Off by
+# default: it keeps each query's text, which nothing else stores. A session that
+# paused persistence writes no row.
+RECALL_LOG = _parse_bool("CPERSONA_RECALL_LOG", False)
+RECALL_LOG_SIZE = max(1, _parse_int("CPERSONA_RECALL_LOG_SIZE", 200))
 
 # How deep a folder may sit below its project (the project itself is depth 0).
 # Lowering it leaves deeper folders readable; it refuses new folders and filings
@@ -812,11 +841,11 @@ def reported_embedding_model() -> str:
     Empty means "not known here" rather than "none": the backend has a model, this
     process just has no way to learn its name.
 
-    Deliberately NOT used for the calibration sidecar or the vector-index fingerprint.
-    Those compare the stored name against the current one to decide whether the
-    embeddings still match, and changing what they store would make every existing
-    http-mode sidecar and index read as stale on upgrade — recalibrating thresholds
-    and rebuilding indexes that are, in fact, still valid.
+    Not used for the calibration sidecar or the vector-index fingerprint. Those
+    record the resolved name as a label and never compare it against the current
+    one: the sidecar is checked against the embedding dimension and the scoring
+    fingerprint, the index against the dimension, so the name does not make either
+    stale.
     """
     if EMBEDDING_MODEL_CONFIGURED or EMBEDDING_MODE == "api":
         return EMBEDDING_MODEL
@@ -1219,6 +1248,10 @@ def transport() -> str:
 
 
 TRANSPORTS = ("stdio", "streamable-http")
+# The transport the stdio relay starts the local service with (cpersona/service.py).
+# Accepted, but not offered: it is not meant to be set by hand, so a refusal does
+# not list it.
+LOCAL_SERVICE_TRANSPORT = "local-service"
 
 
 def validate_transport() -> None:
@@ -1245,8 +1278,16 @@ def validate_transport() -> None:
             "Unknown transport: '' (CPERSONA_TRANSPORT is set but empty; unset it to use "
             f"stdio, or set one of {', '.join(TRANSPORTS)})"
         )
-    if name not in TRANSPORTS:
+    if name not in TRANSPORTS and name != LOCAL_SERVICE_TRANSPORT:
         raise ValueError(f"Unknown transport: {name} (expected one of {', '.join(TRANSPORTS)})")
+
+
+def serves_local_user() -> bool:
+    """True when this process serves the person on its own machine: the stdio
+    server, or the local service that stdio clients relay to. Such a process may
+    open a page in that person's browser and answers as the reserved "local"
+    principal; a server reached over the network does neither."""
+    return transport() in ("stdio", "local-service")
 
 
 def shared_transport() -> bool:

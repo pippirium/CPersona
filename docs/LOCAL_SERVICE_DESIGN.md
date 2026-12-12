@@ -1,0 +1,344 @@
+# The local service
+
+- **Status**: 2.7.0a1. The stdio entry relays to the service by default;
+  `CPERSONA_LOCAL_SERVICE=off` keeps the old in-process server until 2.7.0b1,
+  which removes it.
+- **Scope**: how a stdio launch finds or starts the one server for its store, what
+  that server accepts, and when it stops. The versioned `/api/v1` the dashboard
+  and command line will share, and the browser sign-in, are later steps of 2.7
+  ([below](#what-is-not-here-yet)).
+- **Code**: `cpersona/service.py` (the relay side), `cpersona/entry.py` (the
+  command), the `local-service` transport in `cpersona/server.py`.
+
+## Why
+
+Up to 2.6 every MCP client that launched `cpersona` got a process of its own that
+opened the database and served that client. Three clients open meant three
+processes writing one SQLite file, three copies of every process-wide state (the
+embedding cache, the calibration, the no-persist pause), and a dashboard that read
+the file directly beside them. Two processing paths, stdio in-process and the HTTP
+server, carried the same tools.
+
+From 2.7 there is one server per store on the person's machine. A stdio launch is a
+relay to it, so the clients of a store share one process and one writer, and the
+HTTP transport is the only processing path.
+
+The client's configuration does not change: the line that launched `cpersona`
+before launches the relay now.
+
+## What a stdio launch does
+
+1. Work out the store: the absolute path of `CPERSONA_DB_PATH` (or of the relative
+   default, `data/cpersona.db`, against the client's working directory).
+2. Under a lock for that store, ask whether a service runs for it: a running
+   service holds the store's liveness lock (`<key>.alive`) for its whole life. If
+   one does, read its record; if the service answers on the recorded port as this
+   store's service, check its settings ([next section](#which-service-a-client-uses))
+   and use it.
+3. If none runs, start one, detached from the client
+   ([how](#starting-a-service-that-outlives-its-client)), wait until it answers
+   as the service it started (with its settings digested under the salt it was
+   given, which nothing else on the machine knows), and record it. A service that runs but cannot be used (its record is missing,
+   is not the owner's own file or lacks a usable key, port, process id or token, or it
+   does not answer as this store's service) is
+   reported, and no second one is started: two services would both write the store.
+4. Forward the client's messages to it over loopback HTTP, with the existing stdio
+   proxy (`cpersona/proxy_stdio.py`), adding the service's token and a name for
+   this connection.
+
+The relay does not import the server: the command decides what to run from its
+arguments and environment before anything heavy is loaded, so relaying costs a
+small fraction of the server's own start.
+
+A store that is not named by a path is served in process, as before 2.7:
+`:memory:` is private to its client and ends with it, and a `file:` name cannot be
+made absolute without deciding what it names.
+
+## Which service a client uses
+
+A service is keyed by the **store** and the **version of this package**. Two
+versions keep separate services, as two versions of the stdio server kept
+separate processes. The older one stops once it has been idle for the idle period.
+
+The client's **settings** travel with it. Every `CPERSONA_*` and `EMBEDDING_*`
+variable is part of the store's configuration except the few that describe one
+connection: `CPERSONA_TRANSPORT`, `CPERSONA_REMOTE_URL`, `CPERSONA_AUTH_TOKEN`,
+`CPERSONA_PROXY_MAX_INFLIGHT`, `CPERSONA_HTTP_HOST`, `CPERSONA_HTTP_PORT`,
+`CPERSONA_LOCAL_SERVICE`, `CPERSONA_SERVICE_DIR`, and the variables the relay
+itself passes to the service. A path setting (a name ending in `_PATH`, `_FILE`
+or `_DIR`) is compared as the absolute file it names.
+
+A client whose settings differ from those of the running service is **refused**,
+and every request it sends is answered with an error naming the settings that
+differ, never their values. Two other answers were possible, and both are worse:
+
+- serving it from a service configured differently loses a setting the client asked
+  for, silently;
+- starting a second service on the same store brings back the second writer the
+  service exists to remove.
+
+The comparison uses one keyed hash per setting, with a random key the service is
+started with, so the service's answer about itself carries no setting's value,
+including secrets such as an embedding API key.
+
+## What the service accepts
+
+The service runs the HTTP transport with the name `local-service`, which the
+relay sets. It differs from a deployment of the HTTP transport in what it lets in:
+
+- It binds `127.0.0.1` only.
+- Every request carries the service's **token**. The relay reads it from the
+  service record, which only the owner can read. The token is new for every
+  service started.
+- The **Host** header must name the loopback address and the service's port. A
+  web page that points a name of its own at `127.0.0.1` sends that name, and is
+  refused.
+- No CORS, no OAuth discovery, and no catch-all route: `/mcp/`,
+  `/api/v1/instance`, `/api/v1/stop`, the [read API](#the-read-api) and the
+  [write route](#the-write-route) are all there is, and any other path is 404.
+- With an ACL file, every request is the reserved `local` principal, as the
+  stdio process was ([ACL design §5.4](ACL_DESIGN.md)).
+- It serves the person on its own machine, so it behaves as the stdio server did
+  where the two transports differ: `open_dashboard` opens a page on this machine.
+
+`/api/v1/instance` answers what the service is (the package version, its key,
+store, process id, the settings hashes and the idle period), and `503` once it is
+stopping, so a relay does not hand a client to a service that is about to close.
+`/api/v1/stop` asks it to stop. A request to either with another method is
+answered 405.
+
+## The read API
+
+From 2.7.0a2 the service also answers the dashboard's reads under `/api/v1/`, and
+an HTTP server answers the same routes, so a client reads a store on this machine
+and one on a server in the same way. The answers are the dashboard's own: the
+route `/api/v1/<route>` answers what the dashboard's `/api/<route>` does
+(`cpersona/dashboard/api.py`).
+
+| Route | Answers |
+|---|---|
+| `overview` | what the store holds and when it was written, with the latest memories and the ones recalled most |
+| `state` | what the store says about itself: the records a vector search cannot reach, the files beside it, the calibration it keeps |
+| `tree`, `memories`, `memory` | one folder's children (`path`, a JSON list of folder names), the memories of a folder or a search (`q`, `path`, `month`, `limit`, `offset`), one memory (`id`) |
+| `search` | the full-text search (`q`, `case`, `sort`, `limit`, `offset`) |
+| `episodes`, `episode` | the episodes (`q`, `limit`, `offset`), one episode (`id`) |
+| `entities`, `entity` | the entities (`q`, `limit`, `offset`), one entity (`id`) |
+| `profiles` | the profiles (`agent`) |
+| `recalls`, `recall` | the recall log (`q`, `limit`, `offset`), one logged recall (`id`) |
+| `graph` | a folder's picture (`path`, `month`), or the neighbours of a memory (`around`, `hops`), its group (`cluster_of`), or the memories naming an entity (`entity`) |
+| `map` | the whole store by `lens`: `tree`, `entities` or `clusters` |
+| `health` | the server's check, the same as `check_health` without repairs |
+
+- **Who may ask**: on the local service, the holder of the service's token, as
+  for every other path. On an HTTP server, a caller with the bearer token, and
+  only with `CPERSONA_DASHBOARD_REMOTE` on (and `CPERSONA_DASHBOARD`, which is on
+  by default): the read API goes with the remote dashboard and has no switch of
+  its own. It does not need `CPERSONA_DASHBOARD_PUBLIC_URL`, which only the
+  dashboard's sign-in links use.
+- **What a caller sees**: with an ACL, only the agents the caller's grants let it
+  read, narrowed as the remote dashboard narrows them (no id of a hidden record in
+  a mention, relation or neighbour). On an HTTP server the caller is the client
+  its token or OAuth grant names; on the local service it is the reserved `local`
+  principal, as for its tools, and a table with no row for it grants it nothing
+  (`403`). `health` answers only a caller who reads every agent. A per-subject
+  connection reads nothing yet (`403`). Only the local service's unnarrowed owner
+  is told where the store is on disk, in an error or a failed health check.
+- **What it answers**: GET and HEAD. A path below `/api/v1/` that names no route,
+  in whatever spelling (`/api/v1/memories/` and `/api/v1//memories` among them),
+  is `404` and never reaches the MCP endpoint; any other method on a route is
+  `405`. A number too large for the store (an `id` or an `offset`) is `400`. One
+  `health` check runs at a time, and it counts until it has finished even when the
+  caller that asked for it has gone; one asked meanwhile is `429`.
+- **One contract**: `tests/test_api_v1.py` sends every route to the local service
+  and to an HTTP server as the server builds each, and compares each answer with
+  the dashboard's.
+
+The command line's dashboard (`cpersona dashboard`) is the first client: it asks
+the store's service for every answer instead of opening the database file
+(`cpersona/dashboard/client.py`). It joins the running service whatever its
+settings, since a read does not depend on them. It tells that service from a
+program that took the port after the service stopped by the settings digests the
+service answers with: they are salted with a value only the service's record
+(owner-only) holds, and the record holds them too. It finds the service again for
+every read, and reads the note below again for every service it starts, so a page
+left open for days starts one with the settings the store's clients use then.
+When none runs it starts one, and a terminal has none of
+the settings a client's configuration gives its server, so each service notes the
+store's settings it runs with beside the store's path in the list the dashboard
+reads (`~/.cpersona/stores.json`, owner-only, API keys among the settings), and the
+dashboard starts the service with those. The store is matched by the file, so a
+path spelled another way finds its clients' note.
+
+Settings choose the environment a service starts in, so they are trusted only from
+this user's private regular file and only under a store's setting names
+(`CPERSONA_*` and `EMBEDDING_*`, less the per-connection ones). A list that is not
+that file stops the dashboard with the reason, before the dashboard notes the
+store in it; a note a server writes over it does not carry its settings over. The
+list is written through a temp file no other writer holds, which a failed write
+removes.
+
+With no settings noted (no client has used the store through its service yet, as
+right after an upgrade), the dashboard starts no service and reads the file
+itself, read-only, as up to 2.6. A service it started would have only the
+terminal's settings: the client that came next would be refused until that
+service stopped, and the service would have run its start-up work on settings no
+client chose. The first client to use the store notes its settings, and from then
+on the dashboard reads through the service.
+
+## The write route
+
+From 2.7.0a2 the local service also takes several writes in one request:
+`POST /api/v1/batch` (`cpersona/batch.py`). It is for a program that brings many
+records into a store, which would otherwise make one tool call for each. The
+first is `cpersona import --write`
+([operations](operations.md#bringing-in-memories-another-tool-keeps-as-files)).
+
+```json
+{"agent_id": "notes", "project_id": "", "channel": "", "dry_run": false,
+ "ops": [
+   {"op": "add", "id": "notes:a.md", "content": "...",
+    "timestamp": "2026-11-07T01:02:03+00:00", "metadata": {}},
+   {"op": "update", "memory_id": 12, "content": "..."},
+   {"op": "delete", "memory_id": 13}
+ ]}
+```
+
+- **Each operation is a tool call**: `add` runs `store`, `update` runs
+  `update_memory` and `delete` runs `delete_memory`, through the handler the
+  server holds for that tool. The access table, a paused session, the content
+  rules and the duplicate checks therefore apply as they do to the tools, and
+  each operation is answered with its tool's answer, in its place in `results`.
+  There is no second way to write. The agent is the request's, so one batch
+  writes one agent's records. `project_id` and `channel` say where an `add`
+  lands; an edit or a delete names its row by id.
+- **A request that is not well formed runs nothing** (`400`): every operation is
+  read and checked against its tool's argument schema before the first one runs.
+  A key the request or an operation does not take is refused, not ignored. One
+  request carries at most 100 operations, in a body no longer than the server's
+  budget for one (`CPERSONA_HTTP_MAX_BODY_BYTES`, `413`).
+- **Operations are committed one by one**, in order. One the store refuses (a
+  duplicate, a locked or missing row) is answered in its place and does not stop
+  the ones after it, as it would not have between tool calls. The request as a
+  whole is not a transaction.
+- **`dry_run` writes nothing.** Each operation runs its tool up to the point
+  where the write would start, so the answer comes from the write's own checks.
+  An `add` answers `would_store`, or the `skipped` or `rejected` a write would
+  get. An `update` or a `delete` answers `would_update_id` or `would_delete_id`,
+  or says why the row cannot be changed. No embedding is computed. No tool
+  argument reaches this: a tool called by its name always writes.
+- **Only the local service has it.** An HTTP server mounts the same API without
+  the route, so the path is `404` there: a write route on a public address waits
+  for the review of the sign-in in 2.7.0a3. Any other method on the route is
+  `405`.
+- **Embeddings are computed as each record is written**, as `store` computes
+  them. A record can be found when its request returns, and a sender paces
+  itself by the size of its batches.
+- **What holds it**: `tests/test_api_v1_batch.py` sends the route to both
+  servers as the server builds each.
+
+## Callers that declare no session key
+
+A caller that sends no `session_key` used to land in the stdio process's one
+bucket, which was that client's own. In a service shared by several clients that
+bucket would be shared too: a keyless `pause_persistence` from one client would
+silently skip the writes of another.
+
+So each relay names its connection (a random id per launch, sent in the
+`X-CPersona-Connection` header), and the service makes that name the bucket of a
+keyless caller ([session identity](SESSION_IDENTITY_DESIGN.md)). The bucket is
+still undeclared: responses read as they did under stdio (`scope: "process"`), the
+degraded-recall runbook is given once per connection, and the `identity_shared`
+flag stays off. A declared key works as before. The remote HTTP transport ignores
+the header.
+
+## Lifetime
+
+- **Idle stop**: the service stops when nothing has used it for
+  `CPERSONA_SERVICE_IDLE_MINUTES` (30 by default; `0` keeps it running). A
+  request in progress is use, and so is a connected client: each relay tells the
+  service it is still there every five minutes, so a client that is open but quiet
+  does not lose the service, and with it a pause it set.
+- **Explicit stop**: `cpersona service stop [KEY]`; `cpersona service list` shows
+  the recorded services without their tokens.
+- **Restart**: when a relay finds nothing listening (the service stopped while
+  idle, crashed, or the machine slept through its idle period), or the service
+  refuses a message unread (401: the port now belongs to another service or
+  program; 503: the service is stopping), it finds or starts a service once and
+  sends the message again; nothing had run, so nothing runs twice. If that fails
+  too, the client gets an error naming the service's log.
+- **No service at first**: a relay whose first attempt found no service keeps
+  running. Each request asks again, and one that still finds none is answered with
+  why.
+  The relay never falls back to serving the client in-process, which would bring
+  the second path back.
+- **Startup failure**: a service that exits before it answers, or does not answer
+  within 60 seconds, is reported with the last lines of its log.
+
+## Starting a service that outlives its client
+
+The service has to survive the client that started it: closing one editor must not
+stop the memory of another. What that takes was measured on each platform before
+the design was fixed.
+
+- **macOS and Linux**: the service is started in a new session. It survives the
+  client's process group being killed, and an ssh connection that launched it over
+  stdio being closed.
+- **Windows**: the service is started detached, in a process group of its own,
+  outside the job the client runs in, and through an intermediate process that
+  exits at once. Each part is needed. A detached process alone ended with the
+  session that started it; breaking away from the job kept it alive across the
+  session but not when the client ended its process tree, which follows the
+  parent link that the intermediate process removes. The first start of the
+  server is slower on Windows (the import), and later connections are not.
+- **Sandboxed clients**: a client that runs its tools in a read-only sandbox still
+  reached a service on loopback, and the service outlived the client.
+- **Every platform**: the service runs in the service directory, not in the
+  client's working directory, and its Python is started with `-P` and
+  `PYTHONSAFEPATH=1`. A client's working directory is often a project the person
+  has just opened, and `python -m` looks there first for the module it runs and
+  for every module that module imports. A path setting given relative to the
+  client's working directory reaches the service as the absolute path it names
+  there: a store setting is compared as that path, and `CPERSONA_SERVICE_DIR`
+  is where the service holds its liveness lock. A relative `output_path` or
+  `input_path` given to `export_memories` or `import_memories` is resolved in
+  the service directory, so give those tools an absolute path.
+
+## Files
+
+`~/.cpersona/services/` (`CPERSONA_SERVICE_DIR` moves it), owner-only:
+
+| File | What it holds |
+|---|---|
+| `<key>.json` | port, process id, version, start time, the store, the token and the hash key |
+| `<key>.lock` | held while a relay finds or starts the service |
+| `<key>.alive` | held by the service for as long as it runs; whether it is held is how a relay tells that a service runs |
+| `<key>.log` | the service's output; started afresh when it passes 5 MB at a start |
+
+The key is a hash of the store path and the version.
+
+## What is not here yet
+
+- **2.7.0a3**: one browser sign-in for the local service and remote servers, and
+  with its review the [write route](#the-write-route) on an HTTP server.
+- **2.7.0b1**: the in-process stdio server and `CPERSONA_LOCAL_SERVICE` are removed,
+  with `open_dashboard` and the dashboard's own server and sign-in.
+- Not planned for 2.7: registering the service with the operating system's service
+  manager. It starts when a client needs it.
+
+## Invariants
+
+1. One service per store and version: a second client of the same store and
+   settings joins the running service (`tests/test_local_service.py`, the test that
+   starts real services).
+2. A client with other settings is refused with the names of the differing settings
+   and no values.
+3. No request reaches the MCP endpoint without the token and a loopback Host.
+4. A keyless caller's in-process state is its connection's: one connection's pause
+   does not skip another's writes.
+5. The service stops only when idle (no request in progress, no recent request or
+   heartbeat), or when asked.
+6. A relay retries a message only when nothing ran (nothing was sent, or the
+   service refused it unread), and only once.
+7. At most one service runs per store and version: a service takes the store's
+   liveness lock before it opens the store and exits if the lock is held, and a
+   relay starts none while it is held.

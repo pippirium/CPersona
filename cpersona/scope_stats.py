@@ -191,18 +191,17 @@ async def get_span(
     # it was the text maximum -- and the call site, which needs BOTH ends parsed,
     # then dropped the whole scope's span: bug-237's effect by another spelling.
     # So an end is also checked with the caller's own parser, and one it cannot
-    # read is stepped past (each step is another seek, from just beyond it). The
+    # read is stepped past (read on from just beyond it, in the index's order). The
     # parsed value is not returned; what comes back is still SQLite's string.
-    sql = (
-        f"SELECT {{agg}}(timestamp) FROM memories "
-        f"WHERE timestamp != '' AND datetime(timestamp) IS NOT NULL{iso.and_clause}"
-    )
-    lo_text = await _readable_end(db, sql.format(agg="MIN"), iso.params, ">")
-    hi_text = await _readable_end(db, sql.format(agg="MAX"), iso.params, "<")
+    stamps = f"FROM memories WHERE timestamp != '' AND datetime(timestamp) IS NOT NULL{iso.and_clause}"
+    sql = f"SELECT {{agg}}(timestamp) {stamps}"
+    onward = f"SELECT timestamp {stamps} AND timestamp {{step}} ? ORDER BY timestamp {{order}} LIMIT ?"
+    lo_text = await _readable_end(db, sql.format(agg="MIN"), onward.format(step=">", order="ASC"), iso.params)
+    hi_text = await _readable_end(db, sql.format(agg="MAX"), onward.format(step="<", order="DESC"), iso.params)
     window = (
         "SELECT timestamp FROM memories "
         f"WHERE timestamp != '' AND datetime(timestamp) IS NOT NULL{iso.and_clause} AND {{edge}} "
-        "ORDER BY julianday(timestamp) {order}, timestamp {order} LIMIT 1"
+        "ORDER BY julianday(timestamp) {order}, timestamp {order}"
     )
     # A row the parser cannot read can sit inside the window and, by julianday(),
     # past the true end, so the row the window answers is not taken on trust (see
@@ -236,35 +235,57 @@ def _readable(text) -> bool:
     return isinstance(text, str) and _parse_timestamp_utc(text) is not None
 
 
-async def _readable_end(db, sql: str, params, step: str) -> str | None:
+#: Rows read per round trip while unreadable values are walked past.
+_SETTLE_PAGE = 256
+
+
+async def _readable_end(db, sql: str, onward: str, params) -> str | None:
     """The single aggregate ``sql`` answers, stepped past values the caller cannot parse.
 
-    ``step`` is ``>`` under MIN and ``<`` under MAX. Each retry is the same seek from
-    just beyond the value it declined, so the cost is one seek per distinct
-    unreadable value sitting at that end of the scope: none, normally.
+    The aggregate is one seek, and normally the whole cost. Only when the parser
+    declines its answer is ``onward`` read: the scope's stamps beyond a given one, in
+    order away from that end, a page at a time, until one the parser reads.
+
+    bug-1039: each declined value was answered with the aggregate again from just
+    beyond it, one statement per distinct unreadable value at that end, and
+    ``store`` keeps a stamp as it is given. A page costs one statement for up to
+    ``_SETTLE_PAGE`` values, and the next page starts beyond the last value of this
+    one, so a value stored many times is still passed in one step, as it was.
     """
     rows = await db.execute_fetchall(sql, params)
     text = rows[0][0] if rows else None
     while text is not None and not _readable(text):
-        rows = await db.execute_fetchall(f"{sql} AND timestamp {step} ?", (*params, text))
-        text = rows[0][0] if rows else None
+        page = await db.execute_fetchall(onward, (*params, text, _SETTLE_PAGE))
+        text = None
+        for (stamp,) in page:
+            if _readable(stamp):
+                return stamp
+            text = stamp  # unreadable: the next page starts beyond it
     return text
 
 
-async def _settle(db, window: str, *, order: str, edge: str, params) -> list:
-    """The window's one row, passing over values the caller cannot parse: ``[]`` if none.
 
-    A value the parser declines is excluded and the window asked again, so the cost
-    is one more statement per distinct unreadable value that would have won: none,
-    normally.
+
+async def _settle(db, window: str, *, order: str, edge: str, params) -> list:
+    """The window's first row the caller can parse, in the window's order: ``[]`` if none.
+
+    The first row is asked for alone, which is the whole cost normally. Only when the
+    parser declines it is the same window read on, in order, until a row it can read.
+
+    bug-976: a declined value was excluded and the window asked again, so N such
+    values cost N statements of about N rows each, and the exclusion list grew one
+    bound parameter per value until SQLite refused the statement.
     """
-    declined: list[str] = []
-    while True:
-        excluded = f" AND timestamp NOT IN ({', '.join('?' * len(declined))})" if declined else ""
-        rows = await db.execute_fetchall(window.format(order=order, edge=edge + excluded), (*params, *declined))
-        if not rows or _readable(rows[0][0]):
-            return rows
-        declined.append(rows[0][0])
+    sql = window.format(order=order, edge=edge)
+    rows = await db.execute_fetchall(f"{sql} LIMIT 1", params)
+    if not rows or _readable(rows[0][0]):
+        return rows
+    async with db.execute(sql, params) as cursor:  # bug-976: one statement, read on in order
+        while page := await cursor.fetchmany(_SETTLE_PAGE):
+            for row in page:
+                if _readable(row[0]):
+                    return [row]
+    return []
 
 
 async def get_pool_counts(

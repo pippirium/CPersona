@@ -29,9 +29,15 @@
 | `CPERSONA_FTS_ENABLED` | `true` | Create the full-text (keyword) index at startup. `false` leaves a database that has none without one, so recall has no keyword channel over it; set back to `true`, the next start creates the index and fills it from the stored rows. It does not remove an index that already exists |
 | `CPERSONA_LOGICAL_DIRECTORY` | `false` | A trial in the 2.6 line. `true` lets `list_memories` take a `path` and answer with one level of a read-only folder view of the records: agent, project, channel, then the UTC year and month of each record's time, with memory and episode counts per folder and refs in the month folder. Nothing is stored, moved or narrowed, and recall is unchanged. `false` leaves the tool's definition and its answers as they were |
 | `CPERSONA_DECLARED_FOLDERS` | `false` | `true` lets an agent declare folders under a project and file each memory or episode into one of them: `store` takes `folder`, and the `organize_folders` tool creates, renames, moves and deletes folders and files and unfiles records. `list_memories` with `view: "folders"` opens them by `path` ([agent, project, folder, ...]), and `recall` and `reconstruct` with `include_folders: true` return each record's folder, added after the answer is cut and outside a mode's cap (`folder_tokens`). Folders classify and never narrow: no search reads them, and a locked record can be filed because the record itself is not written. `check_health` gains `folder_unfiled` (info) and `folder_integrity`. `false` leaves every tool definition and answer as it was; the two tables exist either way and stay empty |
-| `CPERSONA_DASHBOARD` | `true` | Registers the `open_dashboard` tool, with which an agent opens the read-only [dashboard](operations.md#the-dashboard) for the database this server serves and gives the person its address. Under the stdio transport by default. Over HTTP the page would open on the server's own loopback, out of the person's reach, so there the tool is registered only with `CPERSONA_DASHBOARD_REMOTE` on. `false` removes the tool definition. `cpersona dashboard --db <path>` works either way |
-| `CPERSONA_DASHBOARD_REMOTE` | `false` | `true` serves the [dashboard](operations.md#the-dashboard) from the HTTP transport under `/dashboard/`, opened from one-time links that `open_dashboard` returns to an authenticated client, and showing only the agents that client may read. Needs `CPERSONA_DASHBOARD_PUBLIC_URL`. No effect under stdio |
+| `CPERSONA_TOOL_SURFACE` | unset | Which tools `tools/list` shows. `default` shows six tools (`store`, `reconstruct`, `get_contents`, `archive_episode`, `update_memory`, `delete_memory`) and three gateways, `read_ops`, `write_ops` and `destructive_ops`, that run every other tool as an operation of the same name: `read_ops(op="list_memories", args={...})`. The gateways are split by what an operation can do, so a host that asks before a destructive call is not asked before a read; `read_ops(op="describe", args={"op": "<name>"})` returns an operation's full description and arguments. `full` shows every tool by its own name and no gateway. Unset, a store this version creates gets `default`, and a store that was already in use keeps `full`, because the instructions written against it call tools by name and a client only lets its model call what the list shows. Such a store carries a `suggestion` on a recall once a day saying it can switch; setting either value stops it. A client sets this in the `env` of its own MCP entry and its relay sends it with each request, so two clients of one store may differ; the server's own value answers a client that sends none. On the default list `check_health`, `deep_check` and `check_update` only read, refusing `fix` and `apply`; `repair_health`, `repair_deep_check` and `apply_update` under `destructive_ops` are the forms that repair or install |
+| `CPERSONA_DASHBOARD` | `true` | Deprecated with the tool, which is removed in 2.7 (`cpersona dashboard` opens the dashboard without an agent). Registers the `open_dashboard` tool, with which an agent opens the read-only [dashboard](operations.md#the-dashboard) for the database this server serves and gives the person its address. Under the stdio transport by default. Over HTTP the page would open on the server's own loopback, out of the person's reach, so there the tool is registered only with `CPERSONA_DASHBOARD_REMOTE` on. `false` removes the tool definition. `cpersona dashboard --db <path>` works either way |
+| `CPERSONA_DASHBOARD_REMOTE` | `false` | `true` serves the [dashboard](operations.md#the-dashboard) from the HTTP transport under `/dashboard/`, opened from one-time links that `open_dashboard` returns to an authenticated client, and showing only the agents that client may read. The same switch serves the [read API](LOCAL_SERVICE_DESIGN.md#the-read-api) under `/api/v1/` to a caller with the bearer token, with the same reach. The dashboard needs `CPERSONA_DASHBOARD_PUBLIC_URL`; the read API does not. No effect under stdio |
+| `CPERSONA_DASHBOARD_SESSION_KEY` | *(unset)* | The secret the remote dashboard's session cookies are signed with. Unset, the server makes one in a file beside the store (`<name>-dashboard.key`, owner-only) on first use. Changing it, or deleting that file, ends every session |
 | `CPERSONA_DASHBOARD_PUBLIC_URL` | *(unset)* | The address people reach this server at, which the remote dashboard's links start with (for example `https://memory.example.com`). Must be https, or plain http on localhost, because the dashboard's session cookie is Secure |
+| `CPERSONA_DASHBOARD_STORES_PATH` | `stores.json` in `~/.cpersona/` | The list in which each server notes the database it opens when it starts, so `cpersona dashboard` run from a terminal or a shortcut opens the one used last. A [local service](LOCAL_SERVICE_DESIGN.md) also notes the store's settings it runs with (API keys among them), so a dashboard that finds no service running starts it with them. Paths, times and those settings; owner-only. The settings are read back only from this user's private file and only under a store's setting names; a list that is not that file stops the dashboard with the reason. `~` is expanded |
+| `CPERSONA_DASHBOARD_STORES` | `true` | `false` stops each server from noting the database it opens, and a local service its settings, in that list. A list already there is still read, so `cpersona dashboard` without `--db` opens the store it names, or asks for `--db` when there is none; with no settings noted, a dashboard that finds no service running reads the database file itself. |
+| `CPERSONA_RECALL_LOG` | `false` | `true` keeps the trace of each `recall` and `reconstruct` call (references, ranks, scores and reasons, never stored text), with its time, scope, query and the references it returned, in a file beside the store (`<db>.recall-log.db`, owner-only), compressed. It keeps each query's text, which nothing else stores. A session that paused persistence writes nothing; the response a caller receives does not change. Measured on a 12,000-row store, a recall took about a fifth longer with it on |
+| `CPERSONA_RECALL_LOG_SIZE` | `200` | How many of the newest calls the recall log keeps (at least 1); older rows are removed as new ones are written |
 | `CPERSONA_FOLDER_MAX_DEPTH` | `6` | How many levels of folders may sit below a project (1 to 16). Lowering it keeps deeper folders readable, refuses new folders and filings below the limit, and `folder_integrity` names the folders past it |
 | `CPERSONA_RECALL_MODE` | `rrf` | Recall fusion strategy (`rrf`, `rsf`, or `cascade`) — see below |
 | `CPERSONA_RECALL_PREVIEW_CHARS` | `500` | Preview tier: max content chars returned by the recall tools. `full_content=true` returns full text under a 200,000-char per-response budget (bug-211): past it, rows degrade back to the preview tier — most relevant kept whole first (bug-214) — and the response carries `full_content_budget_chars`; `get_contents` fetches the remainder under its own 40,000-char budget. `0` disables the preview tier **and both budgets** — degrading to a disabled tier would silently drop content, so opting out of trimming opts out of it everywhere. Left unset, `CPERSONA_RECONSTRUCT_DEFAULT_BUDGET` and `CPERSONA_RECONSTRUCT_MAX_BUDGET` rise to hold one excerpt of this size |
@@ -74,7 +80,7 @@
 | `CPERSONA_EPISODE_DECAY_RATE` | `0.01` | Penalty decay rate per hour before the boundary |
 | `CPERSONA_EPISODE_DECAY_FLOOR` | `0.5` | Penalty floor (older memories are at most halved) |
 | `CPERSONA_PRIOR_FAR_WEIGHT` | `1.0` | What a vote from the far list is worth, from `0` to `1`, in both fusions ([one prior function](PRIOR_FUNCTION_DESIGN.md#2-the-prior)). Only meaningful when `CPERSONA_VECTOR_REACH` is set above the window; `1` is the unpriced far vote, and `0` takes the far list out of both fusions, so the region between the window and the reach is not scanned. It does not move the far seats, which still start where the reach ends; with them on, set `CPERSONA_VECTOR_REACH` to `0` to turn the reach off |
-| `CPERSONA_PRIOR_AGE_RATE` | `0` | Rate of the age weight `max(floor, 1 / (1 + age_hours × rate))`, which reorders the rows the quality gate admitted and never admits or removes one. `0` turns it off |
+| `CPERSONA_PRIOR_AGE_RATE` | `0` | Rate of the age weight `max(floor, 1 / (1 + age_hours × rate))`, which reorders the rows the quality gate admitted and never admits or removes one. `0` turns it off, and a `deep` recall does not apply it |
 | `CPERSONA_PRIOR_AGE_FLOOR` | `0.3` | Floor of the age weight |
 | `CPERSONA_PRIOR_AGE_ANCHOR` | `newest` | Where age is measured from: the newest memory in the recall's scope (`newest`, so an idle store ranks as it did when last used) or the current time (`now`) |
 
@@ -98,12 +104,12 @@ the ceiling is **10** (or the configured maximum, when that is lower).
 | `CPERSONA_RECONSTRUCT_QUOTE_CHARS` | `800` | An item's head quote: the parts of its record that matched, filled in ranking order up to this many characters and shown in text order — the same filling as the recall excerpt. A record no longer than this is quoted whole. `0` quotes the single governing passage instead, cut at the preview tier, as before 2.6 |
 | `CPERSONA_RECONSTRUCT_FULL_QUOTES` | `5` | How many items, from the first, take the full head quote size above. Since 2.6.4 |
 | `CPERSONA_RECONSTRUCT_TAIL_QUOTE_CHARS` | `400` | The head quote size of every item after those. Left unset it follows a lower `CPERSONA_RECONSTRUCT_QUOTE_CHARS` down; a value set explicitly must be above 0 and at most `CPERSONA_RECONSTRUCT_QUOTE_CHARS`, or the server stops at startup. Equal to it quotes every item alike, as before 2.6.4. Since 2.6.4 |
-| `CPERSONA_RECONSTRUCT_SEQUENCE` | `items` | The payload sequence the budget cuts. `items` is every head quote in item order, then each item's excerpts in turn. `evidence` places every passage of the items' head records in one order across records and cuts that: an item's head quote is the passages of its record the cut took, shown in text order, and an item none of whose passages fit is not returned ([evidence allocation](EVIDENCE_ALLOCATION_DESIGN.md)). `whole` is the same order behind a floor drawn by length: every head record no longer than a quote (`CPERSONA_RECONSTRUCT_QUOTE_CHARS`) first, whole, in item order, then the passages of the longer records in the evidence order. Raising the budget still never removes a passage. Read only while `CPERSONA_RECONSTRUCT_QUOTE_CHARS` is above 0. Experimental. Since 2.6.5a1; `whole` since 2.6.5a3 |
-| `CPERSONA_RECONSTRUCT_DEFAULT_BUDGET` | `4000` | Payload budget in characters of quoted text when the caller omits `budget`; the window's head quote sizes summed when that is more. Left unset it rises to one preview-tier excerpt and follows a lower `CPERSONA_RECONSTRUCT_MAX_BUDGET` down. Provisional until the count and budget sweep chooses it |
+| `CPERSONA_RECONSTRUCT_SEQUENCE` | `items` | The payload sequence the budget cuts under `mode: "full"`; `lite` and `pro` cut `whole` whatever this is set to. `items` is every head quote in item order, then each item's excerpts in turn. `evidence` places every passage of the items' head records in one order across records and cuts that: an item's head quote is the passages of its record the cut took, shown in text order, and an item none of whose passages fit is not returned ([evidence allocation](EVIDENCE_ALLOCATION_DESIGN.md)). `whole` is the same order behind a floor drawn by length: every head record no longer than a quote (`CPERSONA_RECONSTRUCT_QUOTE_CHARS`) first, whole, in item order, then the passages of the longer records in the evidence order. Raising the budget still never removes a passage. Read only while `CPERSONA_RECONSTRUCT_QUOTE_CHARS` is above 0. Experimental. Since 2.6.5a1; `whole` since 2.6.5a3 |
+| `CPERSONA_RECONSTRUCT_DEFAULT_BUDGET` | `4000` | Payload budget in characters of quoted text when the caller omits `budget` under `mode: "full"` (`lite` reads 2,800 characters, and `pro` as much as its cap holds); the window's head quote sizes summed when that is more. Left unset it rises to one preview-tier excerpt and follows a lower `CPERSONA_RECONSTRUCT_MAX_BUDGET` down. Provisional until the count and budget sweep chooses it |
 | `CPERSONA_RECONSTRUCT_FORCED_BUDGET` | *(unset)* | Override the caller's budget and the default for every call |
 | `CPERSONA_RECONSTRUCT_MAX_BUDGET` | `20000` | Absolute budget ceiling; requests above it are clamped and reported. Left unset it rises to one preview-tier excerpt when `CPERSONA_RECALL_PREVIEW_CHARS` is larger. A default or forced value set above it, or any value set below one preview-tier excerpt, stops the server at startup |
 | `CPERSONA_RECONSTRUCT_TOP_K` | `20` | Candidates the recall under `reconstruct` hands to bundling when the call omits `top_k`. Independent of `count` by design; capped by `CPERSONA_RECALL_LIBRARY_MAX_LIMIT` |
-| `CPERSONA_RECONSTRUCT_MAX_HOPS` | `2` | Relation hops the walk follows when the call omits `max_hops`. Above 5 it is lowered to 5, and the response says so |
+| `CPERSONA_RECONSTRUCT_MAX_HOPS` | `2` | Relation hops the walk follows under `mode: "full"`, the only mode that follows it, when the call omits `max_hops`. Above 5 it is lowered to 5, and the response says so |
 | `CPERSONA_RECONSTRUCT_MAX_EVIDENCE` | `40` | Rows kept per item when the call omits `max_evidence`. Above 100 it is lowered to 100, and the response says so |
 
 Precedence is `forced ?? requested ?? default`, capped by the maximum.
@@ -133,7 +139,7 @@ cosine floor of the vector arm, and the post-fusion quality gate
 | `CPERSONA_CALIBRATE_Z_FACTOR` | `1.0` | The `z` that `zscore` uses when the call gives none, clamped to ±10 |
 | `CPERSONA_CALIBRATE_FLOOR` | `0.05` | The lowest value a calibration may set, for the vector floor and the gate alike |
 | `CPERSONA_CALIBRATE_TEMPORAL_WINDOW_MIN` | `30` | Minutes within which two memories count as related, for `separation` and for the gate. With fewer than 10 such pairs, the vector calibration uses each sampled memory's nearest neighbour instead |
-| `CPERSONA_CALIBRATE_ON_MODEL_CHANGE` | `true` | Recalibrate at startup when the stored calibration cannot be used: there is none, the corpus's embedding dimension changed, or the scoring version did. With this and `CPERSONA_AUTO_CALIBRATE` both off, a stale calibration is not applied and `deep_check` reports it until `calibrate_threshold` runs |
+| `CPERSONA_CALIBRATE_ON_MODEL_CHANGE` | `true` | Recalibrate at startup when the stored calibration cannot be used: there is none, the corpus's embedding dimension changed, or the scoring version did. A change of `CPERSONA_RECALL_MODE`, or of whether confidence orders recall (`CPERSONA_CONFIDENCE_ORDERING=legacy` with confidence on), counts as a scoring change, because it changes the score the recall gate compares. With this and `CPERSONA_AUTO_CALIBRATE` both off, a stale calibration is not applied and `deep_check` reports it until `calibrate_threshold` runs |
 | `CPERSONA_RECALL_PRECISION` | `balanced` | Where the gate sits on its calibrated curve: `strict` (fewer unrelated rows, more misses), `balanced` or `lenient` (fewer misses, more unrelated rows), weighting specificity 2.0, 1.0 and 0.5. `set_recall_precision` overrides it per agent |
 | `CPERSONA_FUSED_GATE_BETA` | follows `CPERSONA_RECALL_PRECISION` | A raw specificity weight that replaces the named level |
 | `CPERSONA_FUSED_GATE_SAMPLE_QUERIES` | `40` | Stored memories used as pseudo-queries in one gate calibration draw; each runs one recall |
@@ -207,11 +213,32 @@ reports a file that does not parse.
 | `CPERSONA_OPERATING_CONTEXT` | *(unset)* | `off`, in any case, turns the feature off whether or not the file exists; any other value leaves it on |
 | `CPERSONA_OPERATING_CONTEXT_PATH` | `operating-context.toml` in `~/.cpersona/` | The file to read; `~` is expanded |
 
+## The local service
+
+From 2.7 a client that launches `cpersona` over stdio is relayed to one server per
+store on the same machine, started on first use and stopped when idle. See
+[the local service](LOCAL_SERVICE_DESIGN.md) for what decides which service a
+client uses and why a client with other settings is refused. A store that is not
+named by a path (`:memory:`, or a `file:` name) is served in process instead.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CPERSONA_LOCAL_SERVICE` | *(unset)* | `off` keeps the stdio launch serving its client in its own process, as before 2.7. For reporting problems with the service during the pre-releases; removed in 2.7.0b1 |
+| `CPERSONA_SERVICE_IDLE_MINUTES` | `30` | Minutes the service waits with no request and no connected client before it stops. `0` keeps it running until `cpersona service stop` |
+| `CPERSONA_SERVICE_DIR` | `services` in `~/.cpersona/` | Where the services are recorded, with their tokens and logs (owner-only) |
+
 ## Remote (HTTP) transport
 
 The default transport is stdio, where the MCP client owns the process and no
 network is involved. Set `CPERSONA_TRANSPORT=streamable-http` to serve over
 HTTP instead: one server, several clients, reachable over a network.
+
+**The server speaks plain HTTP.** It has no TLS of its own, so the bearer
+token on every request, and every memory in the requests and answers, cross
+the network as they are. Before a client on another machine connects, put a
+TLS-terminating reverse proxy in front of the port and point clients at the
+proxy's `https://` address. The shipped `compose.yaml` publishes the port on
+127.0.0.1 only for this reason.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -227,12 +254,12 @@ HTTP instead: one server, several clients, reachable over a network.
 | `CPERSONA_OAUTH_JWKS_URI` | *(unset)* | Where the issuer's signing keys are, for a provider whose metadata this server cannot read. Normally discovered from the issuer's own metadata; ignored unless exactly one authorization server is configured |
 | `CPERSONA_ALIAS_LEDGER_FILE` | `alias_ledger.json` beside the DB | Where the per-subject alias ledger lives — the server-written `(issuer, subject) → alias` map behind `"per_subject": true` rows (see [OAuth design §12](OAUTH_DESIGN.md)). Defaults beside the database because the server writes it, unlike the operator-owned ACL file |
 | `CPERSONA_HTTP_MAX_BODY_BYTES` | `4194304` | Budget for one request body, in bytes, counted as it arrives rather than read from `Content-Length` |
-| `CPERSONA_HTTP_BODY_LIMIT_MODE` | `warn` | What crossing that budget costs: `warn` reports it and serves the request anyway, `reject` answers 413 and stops reading, `off` disables the accounting |
+| `CPERSONA_HTTP_BODY_LIMIT_MODE` | `reject` | What crossing that budget costs: `reject` answers 413 and stops reading, `warn` reports it and leaves the refusal to the MCP transport, which is held to the same budget, `off` disables the accounting and the transport's limit |
 | `CPERSONA_EXTERNAL_CONTEXT_MODE` | `warn` | What a `recall_with_context` entry whose declared field is not a string costs: `warn` reads that field as absent and names the entry in `context_field_issues`, `reject` refuses the call, `off` keeps the safe read and drops the report |
 | `CPERSONA_FUTURE_TIMESTAMP_SKEW_SECONDS` | `300` | How far ahead of this server's clock a caller-supplied `timestamp` may be before the write seam calls it wrong |
 | `CPERSONA_FUTURE_TIMESTAMP_MODE` | `warn` | What a stamp past that allowance costs: `warn` stores the row and reports it in the log and in the write's own answer, `reject` refuses the write, `off` stores it silently |
 
-**The body budget measures, it does not yet refuse.** Every other cap in this
+**The body budget refuses a body past it.** Every other cap in this
 server — `CPERSONA_MAX_CONTENT_LENGTH` and the rest — is applied by a tool
 handler, which runs after the whole body has been received and parsed. Those
 caps bound what is stored, and say nothing about what it costs to arrive.
@@ -244,15 +271,25 @@ measured by what arrived. The default of 4 MiB is roughly 29x the largest
 single `store` this server can accept, and 10x a `recall_with_context` carrying
 200 conversation turns, so ordinary traffic is nowhere near it.
 
-The default mode is `warn` on purpose. The request is served in full and the
-crossing is logged at the 1st, 10th, 100th, 1,000th occurrence and on at each
-power of ten, so the line neither floods nor disappears.
+The default mode is `reject`. A body past the budget is answered 413 and the
+rest of it is not read. Until 2.7 the default was `warn`, which delivered the
+body whole, and under it nothing bounded how much of one request body the
+server held, whatever the caller's grants.
 
-Nothing in this project knows what your payloads look like, and a limit that
-refuses before anyone has measured is a limit set by guessing. Run with the
-default, read the log, and set `CPERSONA_HTTP_BODY_LIMIT_MODE=reject` once you
-know the number fits your traffic. Both paths are tested: enabling enforcement
-changes a setting, not a code path.
+The MCP transport buffers a request body before it parses it, and it is held
+to the same budget in every mode but `off`. A body whose `Content-Length`
+declares it past the budget is refused there before any of it is read. Under
+`warn`, a body that arrives past the budget without declaring it is logged and
+then refused by the transport. A crossing found while a body is read is logged
+at the 1st, 10th, 100th, 1,000th occurrence and on at each power of ten, so the
+line neither floods nor disappears.
+
+`off` disables the accounting and the transport's limit together, so nothing
+bounds a request body. If your traffic needs more than 4 MiB, raise
+`CPERSONA_HTTP_MAX_BODY_BYTES` instead.
+
+The local service that a stdio launch relays to holds each message to the same
+budget, so a message past it is answered with an error instead of being served.
 
 **A context entry states its shape now.** Each entry in
 `recall_with_context`'s `external_context` declares five string fields —
@@ -290,9 +327,10 @@ it. `CPERSONA_FUTURE_TIMESTAMP_SKEW_SECONDS` is what separates that from a
 stamp that is simply wrong. Exactly `now + allowance` is accepted; only what is
 past it is reported.
 
-The default mode is `warn`, for the same reason the body budget's is. The row
-is stored as it always has been, the write's answer carries
-`timestamp_ahead_of_clock`, and the log names the setting to change. Set
+The default mode is `warn`, so that the allowance can be checked against real
+traffic before anything is refused. The row is stored as it always has been,
+the write's answer carries `timestamp_ahead_of_clock`, and the log names the
+setting to change. Set
 `CPERSONA_FUTURE_TIMESTAMP_MODE=reject` to refuse such a write instead. Both
 paths are tested: enabling enforcement changes a setting, not a code path.
 
@@ -369,6 +407,23 @@ a token, it will not start.** Set `CPERSONA_AUTH_TOKEN`, or set
 authentication (local development only). Earlier versions allowed an
 unauthenticated loopback bind and logged that it was "bound to loopback only",
 which read as an all-clear and was not one.
+
+**Without authentication, only local names are answered.** In that mode the
+server refuses a request whose `Host` header names anything other than
+`localhost` or a loopback address (421), and a browser request whose `Origin`
+is neither of those nor the claude.ai origins the CORS policy admits (403). A
+web page therefore cannot reach the server by pointing its own host name at
+`127.0.0.1` (DNS rebinding). A client that addresses the server by any other
+name, such as a container's service name, needs `CPERSONA_AUTH_TOKEN` or an
+ACL file.
+
+**With authentication, a request from a web page on another site is refused
+too.** With `CPERSONA_AUTH_TOKEN` or an ACL file the `Host` header is not
+checked, so a deployment behind a proxy or a tunnel keeps its public name. A
+request whose `Origin` is none of the claude.ai origins the CORS policy admits,
+a loopback address, or the host the request was sent to is refused with 403,
+even with a valid token, as the MCP transport requires of every connection. A
+client that is not a browser sends no `Origin` and is not affected.
 
 Setting `CPERSONA_ACL_FILE` satisfies the same requirement a different way.
 Every request must then resolve to a named client, so the single-token check

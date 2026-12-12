@@ -20,19 +20,11 @@ The MessageSource enum on ClotoCore serialises with ``#[serde(tag = "type")]``
 so memories arrive with ``source = {"type": "User", "id": "discord:X", "name": ...}``.
 """
 
-import os
-import tempfile
-
 import pytest
 import pytest_asyncio
 
-# Override DB path BEFORE importing server modules
-_tmpdir = tempfile.mkdtemp()
-os.environ["CPERSONA_DB_PATH"] = os.path.join(_tmpdir, "test_source_id.db")
-os.environ["CPERSONA_EMBEDDING_MODE"] = "none"
-
-from cpersona import memory_handlers # noqa: E402
-from cpersona.database import get_db  # noqa: E402
+from cpersona import memory_handlers
+from cpersona.database import get_db
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -242,3 +234,28 @@ async def test_do_recall_with_context_accepts_source_id_kwarg():
         source_id="discord:111",
     )
     assert "messages" in result
+
+    # Forwarding is only visible when another user's row is in the pool. An
+    # empty query is a recency recall, which the small-pool quality gate does
+    # not trim, so both rows can reach the result.
+    await _seed(
+        _user_msg("alpha note from alice", "discord:111", "Alice"),
+        _user_msg("beta note from bob", "discord:222", "Bob"),
+    )
+    scoped = await memory_handlers.do_recall_with_context(
+        "agent-a", "", external_context=[], limit=10, source_id="discord:111"
+    )
+    scoped_contents = sorted(m["content"] for m in scoped["messages"])
+    # A wrapper that drops source_id returns Bob's row to Alice's recall, and
+    # one that forwards the wrong value returns nothing; both still answer
+    # with "messages".
+    assert scoped_contents == ["alice", "alpha note from alice"]
+    assert all(m["source"]["id"] == "discord:111" for m in scoped["messages"])
+
+    unfiltered = await memory_handlers.do_recall_with_context(
+        "agent-a", "", external_context=[], limit=10
+    )
+    # Without a filter both users come back; otherwise the scoped check above
+    # could pass on a pool that never held Bob's row.
+    unfiltered_contents = {m["content"] for m in unfiltered["messages"]}
+    assert {"alpha note from alice", "beta note from bob"} <= unfiltered_contents

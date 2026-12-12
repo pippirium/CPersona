@@ -6,11 +6,11 @@
 # layer.
 #
 #   export CPERSONA_AUTH_TOKEN=$(openssl rand -hex 32)
-#   docker compose run --rm embedding cembedding-download-model --model jina-v5-nano
+#   docker compose run --rm embedding cembedding-download-model --model bge-m3
 #   docker compose up -d
 #
 # The middle line is not optional bookkeeping. Left to itself the embedding
-# server fetches its weights on the first request -- roughly 800 MB for this
+# server fetches its weights on the first request -- roughly 550 MB for this
 # model -- with the port already accepting connections it cannot answer yet.
 # Downloading once into the volume turns that into a step you watch instead of a
 # timeout you diagnose.
@@ -36,10 +36,11 @@ services:
     build:
       context: https://github.com/Cloto-dev/CEmbedding.git#2c724393acac8a51c59bc1543c829f7d1337513b
     environment:
-      # jina-v5-nano is the model CPersona is tuned for. Changing it here means
-      # changing what the download line above fetches, and re-embedding whatever
-      # is already stored -- vectors of different widths do not compare.
-      EMBEDDING_PROVIDER: onnx_jina_v5_nano
+      # bge-m3 (its int8 ONNX conversion, MIT) is the model CPersona recommends.
+      # Changing it here means changing what the download line above fetches, and
+      # re-embedding whatever is already stored -- vectors of different widths do
+      # not compare.
+      EMBEDDING_PROVIDER: onnx_bge_m3
       EMBEDDING_INDEX_ENABLED: "false"
     volumes:
       - embedding-model:/data
@@ -58,8 +59,11 @@ services:
       CPERSONA_AUTH_TOKEN: ${CPERSONA_AUTH_TOKEN:?set CPERSONA_AUTH_TOKEN — the HTTP transport refuses to start without one}
       CPERSONA_EMBEDDING_MODE: http
       CPERSONA_EMBEDDING_URL: http://embedding:8401/embed
+    # bug-978: loopback only. The server speaks plain HTTP, so the bearer token
+    # and every memory cross the network as they are; another machine reaches it
+    # through a TLS-terminating reverse proxy in front of this port.
     ports:
-      - "${CPERSONA_PORT:-8402}:8402"
+      - "127.0.0.1:${CPERSONA_PORT:-8402}:8402"
     volumes:
       - cpersona-data:/data
     restart: unless-stopped

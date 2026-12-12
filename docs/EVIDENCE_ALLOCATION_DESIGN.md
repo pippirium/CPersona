@@ -1,6 +1,6 @@
 # Evidence Allocation — design
 
-Status: design, for 2.6.5. The first pre-release (2.6.5a1) ships the payload
+Status: shipped in 2.6.5, and the order `mode` cuts since 2.6.8. The first pre-release (2.6.5a1) ships the payload
 sequence ordered across records (sections 3 and 4) as
 `CPERSONA_RECONSTRUCT_SEQUENCE=evidence`, off by default. 2.6.5a3 adds the same
 order behind a floor drawn by record length (`whole`, the end of section 4), also
@@ -52,6 +52,12 @@ neighbour that qualifies it). Every record of every item contributes its
 blocks; a record with no current block set contributes the passages its quote
 is divided into at read time, as today. Overlapping governing ranges of one
 record are merged into one passage before ranking, so no text is offered twice.
+A range that is sure to overlap one already taken is not computed, and the
+context walks of one record stop once they have spanned 16 blocks per block of
+the record (2.7.0a2): the walk that reaches that total still runs, and the blocks
+ranked after it are not walked and offer no passage. On generated records of prose, code,
+lists and notes mixing them, the walks spanned about one block per block, and at
+most about 11.
 
 ## 3. One order across records (2.6.5a1)
 
@@ -139,6 +145,49 @@ still showed less than today's sequence at most budgets: what it ranks below its
 floor includes records between one and two quotes long that today's sequence
 quotes at the top ranks. `evidence` keeps its meaning; `whole` is a separate
 value, and the default does not change.
+
+### The first record only (`lite` from 2.7) { #the-first-record-only }
+
+The floor is drawn by length, not by rank, and it does not cost the same in the
+two modes. Under `lite` the short records of the last items are quoted whole
+ahead of every passage of the first ones, and they take the budget. Under `pro`
+the floor reaches the first 10 items only, and a short record past them has no
+score to compete with, so it ranks after every passage that has one: on the
+development questions of the private real-use pack, no record of 800 characters
+or fewer appeared past the tenth item of a `pro` response.
+
+From 2.7, `mode: "lite"` quotes only the first item's record whole. A later
+record that divides into two or more blocks is quoted by its passages, which
+compete in the order of section 3 like those of a longer record, and none of
+them is cut, since the record fits one quote. A later record of one block stays
+one passage, scored by that block's cosine, and competes the same way. A record
+with no current block set has no score to compete with, so it keeps its place in
+the floor, and a store with no block index answers as it did before. `pro` and
+`full` keep the floor of every short record within their reach.
+
+On the development questions of the private real-use pack, quoting no record
+whole showed every evidence record on 7.66 points more `lite` questions and
+2.43 more `pro` questions than the floor of every short record. On the development questions of
+LongMemEval-S it cut most of the answer out of one short record ranked first,
+which the floor had quoted whole. Quoting the first item's record whole showed
+every evidence record on as many questions as quoting none whole, showed the
+whole evidence text on slightly more of them (0.79 points under `lite`, 0.75
+under `pro`), and quoted that answer whole again. Keeping the first two items'
+records whole was no better on either measure. Such a response holds more items
+and more tokens: under `lite` 11.6 items against 8.7, and 2,227 tokens against
+2,091.
+
+Those were development measurements. The shape was then judged against a rule
+registered before the run, on questions of the private real-use pack that no
+development step had used: six of its question types, each question answered
+six times by Claude Haiku 5.5 reading the returned items as a dated
+conversation. Under `lite` it answered 3.74 points more questions than the
+floor of every short record (z = 2.92 against a critical value of 1.80). On the
+questions the memories cannot answer it scored 1.07 points above `pro`'s
+default, where the rule allowed it to fall 3 points below. On the 400 held-out
+questions of LongMemEval-S it scored 0.08 points lower than before, inside the
+registered margin of 1.5 points. Its responses held 2,200 tokens on average
+against 2,068. `pro` was not judged, so it keeps its floor.
 
 ## 5. Coverage (judged, set aside) { #5-coverage-265a2 }
 

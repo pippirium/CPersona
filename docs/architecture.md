@@ -15,7 +15,7 @@ flowchart TB
         db[("SQLite database<br>memories — content + embedding<br>episodes — summaries<br>profiles — attributes<br>memories_fts / episodes_fts — FTS5<br>pending_memory_tasks — queue")]
         tools --> db
     end
-    embed["Embedding server<br>jina-v5-nano ONNX, 768d"]
+    embed["Embedding server<br>bge-m3 ONNX, 1024d"]
     host -- "MCP (JSON-RPC)" --> tools
     tools -. "HTTP — optional, and the only network boundary" .-> embed
 ```
@@ -96,6 +96,13 @@ A **keyword (`LIKE`) pass is not a fourth retriever.** It sits inside the
 memories channel as a fallback, and runs only when FTS is disabled or its
 `MATCH` returns nothing. It never merges alongside the FTS memories retriever
 — it stands in for it.
+
+The keyword work one query can ask for is bounded, because the query is the
+caller's and every recall's lexical arms share one connection. The full-text
+expression is built from the first 1,024 characters of the query and ORs at
+most 256 of its phrases (a question of 258 CJK characters, or 256 distinct
+words); later phrases are not matched. The `LIKE` fallback matches a term of
+at most 256 characters; a longer query is not matched by it.
 
 The **block arm is not a fourth retriever either**, for the opposite reason: it
 feeds nothing. Where `CPERSONA_BLOCK_RETRIEVAL_ENABLED` is on, it ranks a

@@ -289,6 +289,19 @@ invariant, the gate's rank cut removed, a measured lexical-weight constant and a
 default-off conditional-evidence mode — is decided there, against the success
 condition fixed above.
 
+Adaptive fusion did not ship in 2.6, and [condition 5](#10-what-done-means)
+closes on its second branch: this paragraph records why and what replaces it.
+The research located the losses and showed what can decide the fusion, but the
+reference panel as first specified identified no null and was replaced before
+any code was built on it. The structural fixes the design ships first, the
+reservation invariant and the removal of the gate's rank cut, have not shipped,
+so the pre-registered comparison against the success condition was never run.
+What 2.6 ships in their place is the fixed reciprocal-rank fusion with held
+places for rows it would otherwise bury — the block arm's reservation, the time
+cue's seats and the keyword seat, each measured under a rule fixed before its
+run — and the token caps of `mode`. The fusion programme moves to a later line,
+with its success condition unchanged.
+
 ## 6. Associations and overflow chains as cues
 
 Two features of this line were designed as retrieval paths; the recall process
@@ -373,7 +386,9 @@ effective = min(base, max_count)
   rows never takes a place in the window; up to the reservation, clusters the
   window left out that hold one follow it as items marked
   `admission: "reservation"`, and `reserved_count` says how many came back. They
-  displace no item of the window, a short window is judged without them, and
+  take no place in the window, a short window is judged without them (under a
+  `mode` a short held record can still take a window item's share of the payload,
+  [below](#breadth-before-depth-the-payload-budget)), and
   `returned_count` can exceed `effective_count` by at most `held_places`. The
   default budget widens by one head per held item; a budget the caller or an
   operator named does not, and a held item it leaves out is reported as
@@ -383,7 +398,7 @@ effective = min(base, max_count)
   window the same way: the block reservation (two), up to three time-cue seats
   when a cue is given, the two far seats when they are on, its keyword seat (every
   call since 2.6.12, before that only under a `mode`) and, for `pro`, two more
-  block places (below). Held items can
+  block places, eight extra keyword places and eight depth places (below). Held items can
   therefore follow the window with the block arm off.
 - The unconfigured default is **ten items** from 2.6.0: the count at which the
   recommended configuration was measured with a reader on a pack of a real
@@ -430,9 +445,11 @@ effective_budget = min(budget_base, max_budget)
   counted; `max_evidence` bounds them.
 - A budget below one preview-tier excerpt, or a default or forced budget
   above the maximum, is a startup error, not a silent clamp. The first item
-  therefore always fits. The default and the maximum budget have no value yet:
-  both are chosen by the sweep in section 9, and the figure in the example
-  below is illustrative.
+  therefore always fits. The default budget is 4,000 characters and the
+  maximum 20,000 (`CPERSONA_RECONSTRUCT_DEFAULT_BUDGET`,
+  `CPERSONA_RECONSTRUCT_MAX_BUDGET`). Both are set, not chosen by the sweep in
+  section 9 ([what "done" means](#10-what-done-means)), and the figure in the
+  example below is illustrative.
 - An item carries its head claim in `content` and verbatim excerpts of its
   other retained claims in `excerpts`, most relevant first. Since 2.6 the head
   claim is quoted from the parts of its record that matched the query: the
@@ -474,9 +491,14 @@ effective_budget = min(budget_base, max_budget)
   can therefore tell whether breadth or depth was cut, and a response the budget
   never touched says nothing about it.
 - **`mode`** (2.6.8) names an answer size and caps the `cl100k_base` tokens of
-  the whole JSON the tool returns, counted as the MCP layer sends it, notices
-  and the tool boundary's own fields included; the response states `cap` and
-  `used_tokens`. The vocabulary ships with the package, so the count needs no
+  the whole JSON the tool returns, counted as the MCP layer sends it, the tool
+  boundary's own fields included; the response states `cap` and `used_tokens`.
+  From 2.7 a notice for the person (`advisory`, `update`, `suggestion`) is
+  outside both. It is added after the cut, so the answer that carries one
+  holds what it would hold without it, and that response is larger than
+  `used_tokens` by the notice. Such a notice rides one answer in a session or
+  in a day; counted against the cap, it cut an item from that answer and
+  from no other. The vocabulary ships with the package, so the count needs no
   network. Under a mode the response is the longest prefix of the payload
   sequence whose serialized form fits the cap, so a larger cap never removes an
   item or an excerpt. When not even the first passage fits, its item keeps the
@@ -485,9 +507,23 @@ effective_budget = min(budget_base, max_budget)
   `error: "cap_below_minimum"`, and its `detail` says whether the passage alone
   is over; the error still carries the notices the candidate recall delivered to
   the session, which would otherwise be lost for it. The entity walk is not
-  followed under a mode: its evidence would count against the cap and could cut
-  items, so a mode carries none (`traverse` reads the same relations). A call
-  that names no mode still follows it.
+  followed under `lite` or `pro`: its evidence would count against the cap and
+  could cut items, so they carry none (`traverse` reads the same relations).
+  `mode: "full"` follows it.
+  - **A call that names no mode is answered as `lite`** (from 2.7). Agents
+    seldom name a mode, so the answer they receive is the one a call without
+    a mode gets. From 2.7 that is the smaller answer, and a caller that needs
+    more names `pro` or `full`. In a test with a rule registered before it
+    ran, an agent whose calls without a mode were answered as `lite` answered
+    as many questions of a private pack of real agent memories as one that
+    received the uncapped response: not lower by the registered margin of 2
+    points.
+  - `mode: "full"` (2.7) is the response with no cap, which a call that names
+    no mode received through 2.6: every field, the walk of declared
+    relations, the configured sequence and the default budget
+    ([configuration](configuration.md)). The older flag keeps both of its
+    meanings: `lite: true` is `mode: "lite"`, and `lite: false` is
+    `mode: "full"`.
   - `mode: "lite"` is the preset 2.6.5a3 introduced as `lite=true`, which
     remains its other name (the two together are refused). The budget is 2,800
     characters unless the caller names one (an operator-forced budget still
@@ -505,8 +541,32 @@ effective_budget = min(budget_base, max_budget)
     floor of every item spent the cap on the short records of the last items.
     Whether `pro` ships in a release is decided by a test registered before it
     was built.
+  - Under either mode a prefix of the sequence longer than 16 characters for
+    each token of the cap (80,000 for `pro`) is taken to be over the cap
+    without being counted (2.7.0a2), so a response of text that averages more
+    characters a token, such as long runs of spaces, is cut shorter than its cap.
+  - Under a mode a held item is not always cut first. The floor of records
+    shown whole takes held items as it takes the window's: a held item whose
+    record is short is quoted whole after the window's short records and ahead
+    of the passages of the window's longer records. Within the budget or the
+    cap it can therefore leave out a window item that a call without the held
+    place would have returned, with the shortfall reason `budget_exhausted`.
+    This is the order the registered tests of 2.6.9 and 2.6.13 measured.
+    Held items after every window passage would leave `lite`'s 2,800 characters
+    almost nothing for them, and the keyword seat exists for a record the window
+    does not hold. With `count` omitted `pro` reads 15 items, so its held items
+    sit past the 10 the floor reaches unless the window holds fewer than 10.
+    `full` quotes heads in item order, so its held items come last and are cut
+    first.
+  - From 2.7 the floor of `lite` holds the first item's record only. The
+    records of later items, held items included, are quoted by their passages,
+    which compete in the evidence order; a record with no current block set
+    keeps its place in the floor
+    ([evidence allocation](EVIDENCE_ALLOCATION_DESIGN.md#the-first-record-only)).
+    `pro` and `full` keep the floor described above.
   - Both ask their candidate recall for one **keyword seat** (2.6.9), and so
-    does a call that names no mode from 2.6.12: a place
+    does `full` from 2.6.12, when it was the answer to a call that names no
+    mode: a place
     held, like the block arm's reservation, for a row only the keyword arms
     found that the answer does not hold and that the quality gate either
     refused on its rrf score or admitted before the count cut. Under rrf such a
@@ -517,8 +577,7 @@ effective_budget = min(budget_base, max_budget)
     eligible rows, the one whose text holds the most of the question's parts
     (the coverage ledger's) takes the seat, ties in the gate's order. In recall
     the seat displaces nothing; in the answer it is an item beside the window,
-    marked as a reservation, inside the mode's cap (a call that names no mode
-    has no cap). The recall tool holds no seat. Before 2.6.12 a call that names
+    marked as a reservation, inside the mode's cap (`full` has no cap). The recall tool holds no seat. Before 2.6.12 a call that names
     no mode held none either, and on a small store before calibration that lost
     records: the pool-size gate refused the one note holding an identifier the
     question named exactly, ranked first by the keyword arms alone, and nothing
@@ -528,7 +587,7 @@ effective_budget = min(budget_base, max_budget)
     block arm reached that the reservation did not seat, and they come after
     the keyword, far and cue seats, so a cap that cuts held items from the end
     cuts them before those (the extra keyword places and the depth places come
-    after them). `lite`, a call that names no mode, and the recall tool hold the
+    after them). `lite`, `full` and the recall tool hold the
     reservation's two. On development questions of a private pack of real agent
     memories, four places put more evidence records inside Pro's cap and none
     outside it; under `lite` the same four took room its 3,000 tokens did not
@@ -567,8 +626,8 @@ effective_budget = min(budget_base, max_budget)
     read and the fusion: on 100,000 records on an Intel N150, Pro's median rose
     from 1.20 to 1.36 seconds, about 1.13 to 1.17 times, against 1.7 times when
     both rankings read every arm. `lite` asks for none: one place gained 0.27
-    and 0.70 points for a second ranking of its own. A call that names no mode,
-    and the recall tool, hold no depth place.
+    and 0.70 points for a second ranking of its own. `full` and the recall tool hold no
+    depth place.
   - `pro` quotes the later passages of a held item whose record is longer than
     6,000 stored characters after every other passage of its sequence (2.6.13a2),
     the window's and the other held items' alike, while the item's first passage
@@ -594,7 +653,7 @@ effective_budget = min(budget_base, max_budget)
     same), and the share on LongMemEval-S was 69.7% (2.6.12 70.0%). The rule
     reads only the stored texts and the fused order, never the budget, so the
     response is still the longest prefix of a sequence the budget does not
-    shape. `lite` and a call that names no mode keep the fused order.
+    shape. `lite` and `full` keep the fused order.
   - Both leave out what a reader of a sized answer does not act on: items lose
     `ranges`, an item whose only claim repeats its head carries that claim's
     `as_of` instead of `claims`, and the envelope loses `bounds`,
@@ -662,9 +721,9 @@ layer is present. With no relations this stage is the identity.
   "bounds": { "top_k": 20, "max_hops": 2, "max_evidence": 40, "reached": ["top_k"] } }  // a bound acted
 ```
 
-- `content` is a quotation. If an agent wants a composed sentence, the
-  delegation route (a brief the server prepares, a verdict the agent returns
-  and a separate tool applies) exists for exactly that, and it is optional.
+- `content` is a quotation. A composed sentence is the agent's to write. The
+  delegation route the roadmap plans for it (a brief the server prepares, a
+  verdict the agent returns and a separate tool applies) was not built in 2.6.
 - The **role vocabulary** is fixed now and filled in stages: `supports`,
   `supersedes`, `corrects`, `qualifies`, `contradicts`,
   `temporal_predecessor`. In this line the server can derive `supersedes` (message id and time order) and
@@ -722,8 +781,8 @@ policy has a reproducible baseline and an audit contract.
 The experimental v1 exit retains v0's four stages; the relation walk follows
 declared relations ([associative memory](ASSOCIATIVE_MEMORY_DESIGN.md#3-where-the-graph-is-read-reconstructive-recall))
 and is the identity where none are declared. Since v1.1 it implements the payload budget as
-described above, with a provisional default of 4,000 and maximum of 20,000
-characters until the section 9 sweep chooses them; a caller's budget below one
+described above, with a default of 4,000 and a maximum of 20,000
+characters, set rather than chosen by the section 9 sweep; a caller's budget below one
 head quote (`CPERSONA_RECONSTRUCT_QUOTE_CHARS`, or one preview-tier excerpt with
 filling off) is raised to it and `budget_policy` says so. A claim whose
 record has a current overflow-tree node set is quoted from the node that best
@@ -919,7 +978,14 @@ and the replay outcome. The layering is deliberate. The core stays
 small and general, the profile carries everything recall-specific, and a
 second memory system could implement the profile without adopting this
 server's internals. The profile is written once its second implementation
-exists, as the standard itself was.
+exists, as the standard itself was. Its schema is published ahead of it,
+because section 10 asks for it: the [recall trace](schemas/recall-trace-v2.schema.json)
+fixes the part of a `trace_version` 2 trace that an audit reads, and the
+[failure-attribution record](schemas/recall-failure-attribution-v1.schema.json)
+fixes one audited failure — its code from the taxonomy above, the evidence the
+auditor had for it, the trace it was read from (by digest), the reason when it
+stays unattributed, and the replay's outcome.
+`benchmarks/recall_trace_confirm.py` writes its verdicts in that form.
 
 ## 9. How the line is measured
 
@@ -977,6 +1043,16 @@ returned count always reported as the effective count; excerpts allocated
 before every head is placed; an excerpt taken from outside its item; the
 allocation sequence re-ordered by the budget.
 
+**The exit's parts** are judged one at a time by ablation, under a rule
+registered before the questions are drawn: each part is turned off in
+`mode: "pro"` at the same cap, and the measure is the share of questions
+whose evidence records were all quoted, counted without a reader. On 2.6.16
+the block arm and the evidence allocation each contributed, and the block
+arm's reach alone, an exploratory arm, did not show a contribution
+(`benchmarks/measurements/results-block-evidence-ablation.md`). Two parts are
+not tested, because neither can be turned off: bundling rows into items, and
+quoting from overflow nodes.
+
 **Tokens** are measured as the [project direction](roadmap.md) defines them:
 recall payload tokens, downstream input tokens, end-to-end memory tokens,
 amortised write tokens, and tokens per correct answer. They are reported with
@@ -1005,13 +1081,13 @@ The line closes when all of the following hold, in this order of importance:
    under test.
 4. **Reconstructive Recall exists as a tool** with the count contract, the
    role vocabulary, the nine invariants of section 7 and the mutations of
-   section 9, and its default count and payload budget were chosen by the
-   sweep.
+   section 9, and its default count and payload budget are stated with how
+   each was chosen.
 5. **Adaptive fusion beats the raw embedding on both models** on the same
    benchmark, or the section records why it did not and what replaces it.
 6. **Every failure on the benchmark has a code and a replayable trace**, the
-   unattributed rate is reported and falling, and the auditor profile's
-   schema is published.
+   unattributed rate is reported, every failure that stays unattributed says
+   why it cannot be attributed, and the auditor profile's schema is published.
 7. **The accuracy–token–latency–memory frontier has moved** relative to 2.5,
    with the per-slice regressions disclosed.
 8. **The open quality debt of the 2.5 baseline** — a query-relative score used
@@ -1019,6 +1095,28 @@ The line closes when all of the following hold, in this order of importance:
    scale, mixed-offset timestamps in a text comparison, the `limit` coupling,
    the missing comprehensive baseline — is each fixed, rejected with reasons,
    or carried forward with reasons.
+
+Condition 6 first asked that the unattributed rate be falling. Measured on
+the line's own LongMemEval-S run, the failures that stayed unattributed were
+the questions whose benchmark data marks no answer turn, a floor no tool that
+reads the data can lower, and teaching the tool four more codes left the rate
+where it was ([results](https://github.com/Cloto-dev/cpersona/blob/master/benchmarks/measurements/results-failure-attribution-2611.md)).
+A falling rate would have been reachable only by changing the benchmark, so the
+condition asks for the reason behind each remaining failure instead.
+
+Condition 4 first asked that the default count and payload budget be chosen
+by the sweep of section 9. Its count half ran: on LongMemEval-S's 500
+questions, under a rule registered before any answer call, 8 items held
+accuracy at 19% fewer context tokens and 4 items fell 4.60 points
+([results](https://github.com/Cloto-dev/cpersona/blob/master/benchmarks/measurements/results-omnimemeval-lme-count-curve.md)).
+It did not move the default of ten, which is kept as a contract choice. Its
+budget half was not run. The default budget is set, not measured: 4,000
+characters, or the window's head quotes summed when that is more, which at the
+default count is 6,000, so every item's head fits. The measured bound on what
+a caller reads is the token cap of `mode` instead, whose Lite and Pro caps were
+judged against rules registered before the test questions ran
+([results](https://github.com/Cloto-dev/cpersona/blob/master/benchmarks/measurements/results-omnimemeval-lme-2_6_9.md)).
+So the condition asks that each default be stated with how it was chosen.
 
 Two things are **not** completion conditions, on purpose. The Go index
 service belongs to the runtime axis of the [roadmap](roadmap.md#the-runtime-and-scale-ladder):

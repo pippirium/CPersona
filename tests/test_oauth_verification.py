@@ -315,10 +315,12 @@ async def test_a_token_for_another_resource_is_refused(idp):
 
 @pytest.mark.asyncio
 async def test_a_token_with_no_audience_at_all_is_refused(idp):
-    """``require`` is what makes the audience check unskippable.
+    """A token that omits ``aud`` cannot skip the audience check.
 
     A token that simply omits ``aud`` has nothing to compare, so a decoder that
-    only compares when the claim is present would accept it.
+    only compares when the claim is present would accept it. Two checks refuse
+    it, each on its own: the ``require`` option, and PyJWT itself, which treats
+    a missing ``aud`` as an error whenever ``audience=`` is passed.
     """
     assert await _verifier(idp).verify_token(idp.mint(aud=None)) is None
 
@@ -377,8 +379,10 @@ async def test_a_token_missing_a_required_claim_is_refused(idp, missing):
 
     ``iss`` is refused earliest — with no issuer there is no allow-list entry to
     select, so the token never reaches a key. The others are refused by the
-    ``require`` option, which is what stops a decoder from silently skipping a
-    check whose input is absent.
+    ``require`` option at decode, but it is a backstop rather than the only
+    check: without it, PyJWT still refuses a missing ``aud`` because
+    ``audience=`` is passed, and a missing ``exp`` or ``sub`` fails when the
+    identity is built.
     """
     claims = {
         "sub": "user-1",
@@ -531,6 +535,30 @@ async def test_keys_already_held_survive_an_outage(idp):
 
     idp.jwks_status = 503
     clock[0] += oauth.JWKS_MIN_REFETCH_SECONDS + 1
+    assert await verifier.verify_token(idp.mint()) is not None
+
+    # The token above is answered from the cache, so the outage has not been
+    # met yet. A token naming a key we do not hold is the rotation signal and
+    # forces a refresh into the outage; it is refused, and the key set request
+    # must actually have been made, or nothing below exercises a failed fetch.
+    forged = FakeIdp(issuer=ISSUER, kid="unknown-kid")
+    idp.requests.clear()
+    assert await verifier.verify_token(forged.mint()) is None
+    assert JWKS_URL in idp.requests
+
+    # A refresh that failed must leave the held key in place: without that the
+    # very next token signed with it is refused for as long as the provider is
+    # down, although the key it names was fetched well inside its reuse window.
+    assert await verifier.verify_token(idp.mint()) is not None
+
+    # Past the cooldown the forgotten location sends the next refresh through
+    # the metadata endpoint, which is down too. Failing on that path must not
+    # drop the held key either.
+    idp.metadata_status = 503
+    clock[0] += oauth.JWKS_MIN_REFETCH_SECONDS + 1
+    idp.requests.clear()
+    assert await verifier.verify_token(forged.mint()) is None
+    assert METADATA_URL in idp.requests
     assert await verifier.verify_token(idp.mint()) is not None
 
 

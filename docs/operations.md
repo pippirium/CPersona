@@ -18,12 +18,23 @@ Recommended, in order:
 1. **Online physical backup** (first choice — safe while the server runs):
 
    ```bash
-   sqlite3 "$CPERSONA_DB_PATH" ".backup 'cpersona-backup.db'"
+   (umask 077; rm -f "$HOME/cpersona-backup.db" &&
+     sqlite3 "$CPERSONA_DB_PATH" ".backup '$HOME/cpersona-backup.db'")
    # or
-   sqlite3 "$CPERSONA_DB_PATH" "VACUUM INTO 'cpersona-backup.db'"
+   (umask 077; rm -f "$HOME/cpersona-backup.db" &&
+     sqlite3 "$CPERSONA_DB_PATH" "VACUUM INTO '$HOME/cpersona-backup.db'")
    ```
 
-   Both produce a consistent snapshot under concurrent writes.
+   Both produce a consistent snapshot under concurrent writes. The copy holds
+   every agent's memories, so it must be owner-only. `umask 077` makes a new
+   file owner-only (without it the sqlite3 shell creates a file every local
+   account can read), but it does not change a file already at the path.
+   `.backup` writes into such a file and keeps its mode, and an account that
+   has it open reads whatever goes into it, even after a `chmod`. So both
+   forms first remove an earlier copy with `rm -f`, and the snapshot always
+   goes into a new owner-only file. Anyone who still holds the earlier file
+   sees only what it held before. The absolute path keeps the copy out of
+   whatever directory the shell is in, such as a project checkout.
 
 2. **Offline copy**: stop the server, then copy the `.db` **together with its
    `-wal` and `-shm` siblings**.
@@ -233,13 +244,13 @@ written against both:
 - Set **`CPERSONA_RECALL_MODE=rsf`**. FTS5 tokenizes CJK poorly, and rsf keeps
   the keyword channel's score magnitude in the merge, which is the signal that
   compensates. No further CJK-specific settings exist.
-- Known characteristics of `jina-v5-nano` — the model this project runs, and
-  the one the reference embedding server downloads by default — on Japanese,
-  confirmed by long-term production use: **strong when at least one
+- Known characteristics of `jina-v5-nano` on Japanese, from long production
+  use before this project moved to bge-m3: **strong when at least one
   proper-noun or identifier anchor overlaps** between query and memory;
-  **weak on pure concept matches** with no shared vocabulary. Phrasing queries
-  with a concrete anchor term ("keyword anchoring") is a correct adaptation to
-  the current model, not a workaround to feel bad about.
+  **weak on pure concept matches** with no shared vocabulary. They have not
+  been measured again on bge-m3. Where a model behaves this way, phrasing
+  queries with a concrete anchor term ("keyword anchoring") is a correct
+  adaptation to it, not a workaround to feel bad about.
 - The model slot is replaceable (`CEmbedding` provider). If you swap the
   embedding model, re-embed the corpus in full and then run
   `calibrate_threshold`. The server auto-recalibrates on a *dimension* change,
@@ -290,6 +301,160 @@ first).**
 
 Prefer A until the corpus is large enough that rebuild time actually hurts. It
 has no ledger to corrupt and no drift mode.
+
+### Bringing in memories another tool keeps as files
+
+`cpersona import` reads a folder of memories another tool wrote and reports what
+bringing them into CPersona would carry: how many records, which fields came
+across, which lines are held back and why. A profile says how the tool lays the
+folder out; `claude-code-auto-memory` is shipped. Without `--write` the command
+reads and reports, and writes nothing.
+
+```bash
+cpersona import <folder> --profile claude-code-auto-memory
+cpersona import <folder> --profile <name> --write --agent <agent_id> --dry-run
+cpersona import <folder> --profile <name> --write --agent <agent_id> --out run.jsonl
+```
+
+`--write` sends the records to the store through its local service
+([the write route](LOCAL_SERVICE_DESIGN.md#the-write-route)), so they are
+embedded with the store's own settings. The store is the one `--db` names, else
+`CPERSONA_DB_PATH`, else the only store a server has opened; with several, the
+command asks which and does not guess. A client must have used the store through
+its service once, since that is how the settings a service needs are known.
+`--dry-run` asks the store what the write would do and changes nothing: not the
+store, and not the records file.
+
+A profile sets one of two modes, and `--mode` overrides it. They differ in what a
+later run may change:
+
+- **`index`**: the files stay the original. A later run that is given the earlier
+  run's file (`--previous run.jsonl`) reads the row of every record and writes
+  over the ones that do not hold what the file says now, adds new records, and
+  deletes the rows of records that are gone. This is Pattern B with the command
+  keeping the ledger.
+- **`import`**: the store's copy becomes the original. A later run only adds.
+  What changed or went missing in the source is counted and left alone. A later
+  run knows what was imported from the earlier run's file: without it, a file
+  that was renamed or edited since is imported again.
+
+In both modes a row belongs to a name. A record's id is made from where the
+record is (the shipped profile makes it from the file's name), and nothing
+follows a file from one row to another, because a move can only be guessed from
+two texts being equal. So when a file is renamed:
+
+- In `index` mode it is a record that is gone and a record that is new: a row is
+  added under the new id and the old row is deleted. What was attached to the
+  old row (a lock, an association, a folder) does not come along, a record
+  without a recorded time is dated again, and whatever refers to the old row by
+  its number no longer finds it.
+- After an `import` nothing is written: the text is already in the store, under
+  the name it was imported under. If the file is edited under its new name
+  later, it is a file the store has not seen, and it is imported as a new
+  memory. Two files with the same text are one memory to an import: the second
+  is imported only when the store did not take the first.
+- After an `import`, a new file under the name of one that was imported is taken
+  for that file with a change, and is not imported. Give it another name.
+- A new file that takes a name which already has a row uses that row, with
+  whatever is attached to it.
+
+The report's comparison with the earlier run counts a file whose text is
+unchanged under another name as moved, so that a rename can be seen for what it
+is; what happens to its row is as above.
+
+The records file (`--out`) is what a later run works from. After a write it
+lists what the store holds for the folder: each record as its row was last
+written, with the row's number, and in its first line the folder, the store and
+the agent. Keep one file for a folder and give each run the file the run before
+it wrote (`--previous`, and the same path as `--out`): an older file does not
+name the rows written since, and a run that is given it cannot delete them when
+their files go. A line changes only when the store has answered for its row, and
+a row that was not deleted keeps its line, so a run that stopped part way, a
+locked row and a run that read no records all leave a file from which the next
+run finishes the work. A dry run does not write the file. The command does not
+write over a file that lists rows unless that file is the run's `--previous`.
+
+The file says which row to look at, and the store says whose the row is. Before
+a row is written over or deleted, and before a row the store already held is
+taken as a record's, the command reads it: it must belong to the agent, carry
+the record's id, and say in its metadata that an import of the same folder, in
+the same mode, wrote it. A row that does not is left as it is and listed: a
+memory an agent stored by hand under the same id, or one that came from another
+folder with a file of the same name. So:
+
+- A file is refused for another folder, another mode, another store or another
+  agent than the one it was written for, and for a profile that gives the source
+  another name. Without `--previous`, a run settles every record with the store
+  it is given, and finds the rows an earlier run wrote there. It cannot tell
+  what has left the folder, so it deletes nothing: the row of a file that was
+  removed or renamed stays until a run is given the records file.
+- A run that read no records deletes nothing. Pointing the command at the wrong
+  folder cannot empty a store.
+- A file that is in the folder and could not be read (saved in another encoding,
+  emptied) keeps its row. In `index` mode the report lists it and the command
+  exits 1; after an `import` it is counted with the files that changed.
+- A file that could not be read and has no row is listed, and the command exits
+  1: nothing in the store stands for it.
+- While any file whose text is not known is in the folder (another encoding, no
+  permission to read it, an id another file gives too), nothing is deleted: it
+  may be a file that was renamed. The report names it. An empty file and a link
+  that leaves the folder hold no record, and do not hold the deletion of other
+  rows up. Rows are still added and written over meanwhile, since that leaves
+  every row in place. If the unread file is a renamed one and its old name is in
+  use again, the old name's row then holds the new file's text, and the renamed
+  file's text is in the store again once the file can be read.
+- A file renamed, without a change, to a name the store does not take (an id
+  under which an agent stored a memory by hand, a name longer than the route
+  allows) keeps its old row, so that its text stays in the store. The report
+  lists both. The text is compared as a whole, so this does not cover a file
+  that was edited on the way.
+- The shipped profile passes over the `._name` companion files that macOS writes
+  on volumes of other file systems.
+- A locked row is not deleted. After a rename the text is then in the store
+  under both names until the row is unlocked, and the report says so.
+- When a profile takes ids from the files and two files give the same id,
+  neither is written until one of them changes.
+- A record with a line that is held back is not written. If it has a row from
+  an earlier run, the row stays as it was.
+- In `index` mode a row that was deleted or edited in the store by other means
+  is written again, since the files are the original. After an `import` it stays
+  as the store has it.
+- A record the service does not take (longer than its request budget, or with an
+  id longer than the route allows) is listed, and the rest of the run goes on.
+
+`cpersona import --remove run.jsonl --agent <agent_id>` deletes the rows a run's
+file names, which is how a run is undone as a whole, and leaves in the file the
+rows it could not delete. It takes `--dry-run` too. It deletes a row the run
+wrote even if the memory was edited in the store since. When the service does
+not answer a request to add records, or the run stops before it has read every
+answer, the service may still have added them, so the file notes for those
+records that the answer is missing (`"unanswered": true`). The next
+run finds their rows; `--remove`, and a run that deletes, ask the store about
+such a line before dropping it. The file of a run that only read names no rows,
+and `--remove` deletes nothing for it.
+
+The command exits 0 when everything it set out to do was done, 1 when the store
+refused something, a file could not be brought in or the run stopped (the report
+lists what), and 2 when it was not given what it needs: that includes a records
+file (`--out`) that could not be written, which is found before anything is
+sent. Interrupting the command from the keyboard stops the run like any other
+stop: it reports what it did and keeps the records file. It then ends as an
+interrupted command does, so a script that runs it for one folder after another
+stops as well.
+
+What a rewrite does not change: a row keeps the time and the metadata it was
+first written with (`update_memory` replaces the content only), so after an edit
+the row's `imported_from` still describes the record as it first came in.
+
+In `index` mode a run with `--previous` reads each row once, so it makes about
+one request for each record and a few for what it writes. The command compares a
+row with the record as the store would keep it, using this machine's
+`CPERSONA_MAX_CONTENT_LENGTH`; if the service runs with another value, a record
+longer than the smaller of the two is written again on every run.
+
+A record with no time that a machine recorded is dated when it is written, and
+its metadata says so (`imported_from.time_source` is `none`). A date a person or
+an assistant only wrote into the text is never put in `timestamp`.
 
 ## Scale
 
@@ -478,9 +643,9 @@ python -m cpersona.block_index --db /path/to/cpersona.db status
 `status` says whether a recall can read the file now (`current`) and how far the
 log has moved since the build (`changes_since_build`). It exits 1 when there is
 no file, and 2 when the file exists but cannot be used. To see which read served
-a particular recall, ask for its trace (`trace=true`): `block_source` says `file`,
-or `sqlite` with the reason the file was not read
-([recall trace](RECALL_PROCESS_DESIGN.md#12-shape-trace_version-1)).
+a particular recall, ask for its trace (`trace=true`) as a caller that reads
+every agent: `block_source` says `file`, or `sqlite` with the reason the file
+was not read ([recall trace](RECALL_PROCESS_DESIGN.md#12-shape-trace_version-2)).
 
 `check_health` reports `block_index_absent`, `block_index_unusable` and
 `block_index_behind` as observations while the setting is on: every recall
@@ -493,45 +658,114 @@ the server with the setting off.
 ## The dashboard
 
 `cpersona dashboard` opens a read-only page of a store in the browser: an
-overview of what it holds and when it was written, the logical directory as a
+overview of what it holds and when it was written, with the five memories stored
+last and the five recalled most (a memory never recalled is not listed there),
+the logical directory as a
 tree (agent, project, channel, year, month), a list you can narrow by folder,
 month and text, and each memory in full with how it is split into nodes and
 blocks.
 
 ```bash
+cpersona dashboard                                 # the database a CPersona server opened last
 cpersona dashboard --db ~/.claude/cpersona.db      # or: uvx cpersona dashboard --db …
-python -m cpersona.dashboard --db ~/.claude/cpersona.db
+cpersona dashboard --list                          # the databases CPersona servers have opened
+cpersona dashboard --stop                          # stop the dashboard of that database
+cpersona dashboard --install-shortcut              # a desktop shortcut that opens it
 ```
 
-- **From your agent**: ask it to open the dashboard. Under the stdio transport the
+- **From a terminal or a shortcut**: `cpersona dashboard` opens the database
+  `--db` or `CPERSONA_DB_PATH` names, else the one a CPersona server opened last:
+  each server notes the database it opens in `~/.cpersona/stores.json` when it
+  starts (owner-only; `CPERSONA_DASHBOARD_STORES_PATH` moves it). It listens on
+  port 48700 and runs until `cpersona dashboard --stop`. Run
+  again for the same database, it starts nothing and opens the running one; a
+  port held by another database or program is reported, and `--port` picks
+  another. The browser signs in with a one-time code for a session cookie, so a
+  bookmark or the installed app opens the page again while the dashboard runs.
+  The session ends when the dashboard stops; after a restart, open it from the
+  shortcut or `cpersona dashboard`, which signs the browser in again. A browser
+  sends the cookie to every program on 127.0.0.1, whatever its port, so on a
+  machine other people log in to, stop the dashboard when you are not using it.
+  `CPERSONA_DASHBOARD_STORES=false` stops the servers' notes.
+- **Where the page's data comes from** (2.7): the dashboard asks the store's
+  [local service](LOCAL_SERVICE_DESIGN.md#the-read-api) for every answer rather
+  than opening the database file, so its status page shows the service's own
+  check. It joins the service running for the store, whatever its settings. When
+  none runs, it starts one with the settings the store's last service ran with,
+  which each local service notes in `stores.json` beside the path: a terminal has
+  none of the settings an MCP client gives its server, and a service started
+  without them would refuse the clients that come after it until it stops. With
+  no settings noted (no AI app has used the store through its service yet), it
+  starts no service and reads the file itself, read-only. The settings include API keys, so the
+  list is used only when it is your own private file; otherwise the dashboard
+  stops and says how to fix it (`chmod 600`). Left open past the service's idle
+  stop, the page starts the service again on its next read, with the settings
+  noted by then. With
+  `CPERSONA_LOCAL_SERVICE=off` the dashboard reads the file itself.
+- **A shortcut, and an app**: `cpersona dashboard --install-shortcut` makes a
+  shortcut that opens that database's dashboard with a double-click: on Windows
+  on the desktop and in the Start menu (pin it to the taskbar from there), on
+  macOS an app in `~/Applications` with a link on the desktop (drag it to the
+  Dock), on Linux an entry among the applications and on the desktop.
+  `--remove-shortcut` takes it away. The shortcut runs the Python CPersona is
+  installed in, so install CPersona with `uv tool install` or `pip` for it:
+  `uvx` runs from a cache that can be cleared. The page can also be installed
+  from the browser as an app (Chrome and Edge; Safari's Add to Dock); its service
+  worker passes every request through and keeps nothing in the browser.
+- **From your agent** (deprecated; `open_dashboard` is removed in 2.7, and
+  `cpersona dashboard` above opens the dashboard without an agent): ask it to open the dashboard. Under the stdio transport the
   server registers `open_dashboard`, which opens the page for the database the
   server already uses and returns the address, so nobody has to look the path up.
-  Opened this way the overview also shows the store's health, from the same
-  checks as `check_health` without repairs. The page runs until the server stops.
+  Opened this way the store's status page also shows the server's check, the
+  same checks as `check_health` without repairs. The page runs until the server stops.
   `CPERSONA_DASHBOARD=false` removes the tool. Over HTTP it is registered only with
-  the remote dashboard on (next item).
+  the remote dashboard on (next item). With the agent plugin, `/cpersona:dashboard`
+  asks the agent to open it in your browser: on this machine through the tool's
+  `open_browser`, and from a remote server at once, through a file only you can
+  read that forwards to the link it returns, so nobody copies a link by hand. The
+  link is never passed to a command, whose arguments other accounts can read.
 - **On a server people reach remotely** (off by default): with
   `CPERSONA_DASHBOARD_REMOTE=true` and `CPERSONA_DASHBOARD_PUBLIC_URL` set to the
   address people reach the server at, the HTTP transport serves the page under
   `/dashboard/` and registers `open_dashboard` too. Asked by an authenticated
-  client, the tool returns a new link each time, which opens once within two
-  minutes. The link's code is after `#`, so no request line, access log or Referer
+  client, the tool returns a new link each time, which opens once within ten
+  minutes; the tool tells the agent to give it to the person, or to open it in
+  their browser through a file only they can read, and never to pass it to a
+  command. The link's code is after `#`, so no request line, access log or Referer
   carries it: the page sends it once in a header and gets a session cookie for it
-  (HttpOnly, Secure, SameSite=Strict, sent only to `/dashboard/`, for eight hours).
+  (HttpOnly, Secure, SameSite=Strict, sent only to `/dashboard/`). The session lasts
+  30 days and is renewed once half of it has passed, so a bookmark of the page
+  keeps working for as long as it is used.
   The address must be https, or plain http on localhost; a browser drops a Secure
-  cookie from any other http address, so the tool refuses one.
+  cookie from any other http address, so the tool refuses one. Over HTTP the
+  deprecated `open_dashboard` is, for now, the only way to sign in; a way that
+  does not need it comes before 2.7, which removes the tool.
   - **Who sees what**: only the agents the client's grants let it read. Memories,
     episodes, entities and blocks of any other agent are left out, and so is a
     mention, relation, alias or node that names one of them, so no id of a hidden
-    record reaches the page. Store health is shown only to a client that reads
-    every agent. Without an ACL the holder of the one token sees everything. A
+    record reaches the page. The server's check, the store's files and the
+    calibration values for every agent are shown only to a client that reads
+    every agent; an agent's own calibration values to a client that reads it. Without an ACL the holder of the one token sees everything. A
     per-subject connection cannot open it yet.
   - **What it answers**: GET and HEAD only. Everything outside `/dashboard/`,
-    the bare `/dashboard` included, still needs the bearer token.
-  - **Links and sessions live in the server process**, so a restart ends them and
-    the person asks the agent for a new link. Each client holds at most 20 unused
-    links and 20 sessions; past that its own oldest goes first, never another
-    client's.
+    the bare `/dashboard` included, still needs the bearer token. The server's
+    check runs one at a time: one asked meanwhile is answered `429`, and one that
+    fails is reported without its reason, which goes to the server's log.
+  - **The read API**: the same switch serves the dashboard's reads under
+    `/api/v1/` to a caller with the bearer token, for a program rather than a
+    browser, with the same reach as the page
+    ([the read API](LOCAL_SERVICE_DESIGN.md#the-read-api)).
+  - **The session is the cookie**, signed by the server: it names the client and
+    when it ends, and its signature covers the client's current bearer token
+    (the server's token without an ACL). A restart keeps it. Replacing the
+    client's token, or removing the client from the ACL, ends every session it
+    opened; the grants are read from the ACL on every request. The settings'
+    *Sign out* drops the cookie in that browser. The signing key is
+    `CPERSONA_DASHBOARD_SESSION_KEY` when set, else a file beside the store
+    (`<name>-dashboard.key`, owner-only) made on first use; deleting it ends
+    every session. Unused links live in the server process, so a restart ends
+    them; each client holds at most 20, and past that its own oldest goes first,
+    never another client's.
   - **Memory**: pictures computed for the page are cached per set of grants, so a
     server whose clients hold many different grants holds a cache for each.
 
@@ -544,45 +778,65 @@ python -m cpersona.dashboard --db ~/.claude/cpersona.db
   each page load reads the last committed state. A database whose schema this
   release does not know (newer, or older than schema 19) is refused with a
   message instead of being read.
-- **Who can see it**: it listens on 127.0.0.1 only, on a free port (`--port` to
-  choose one). The address it prints carries a token made for this start after
-  `#`, which the browser never sends in a request; the data is answered only to
-  requests carrying it, only for a Host header naming the loopback address, and
-  only to GET. Another user of the same machine can reach the port but not the
-  data. `--no-browser` prints the address without opening it.
-- **How it is laid out**: a column of icons on the left (overview, memories,
-  network, episodes, entities), a side panel that browses the logical directory or
-  searches, and tabs. Each memory opens in a tab of its own, and each tab has its
-  own back and forward (Alt+← / Alt+→). Ctrl or ⌘ with K, O or P opens the command
-  palette. The settings at the foot of the side panel are kept in the browser.
-- **Search**, in the side panel, finds memories whose text holds every word typed,
+- **Who can see it**: it listens on 127.0.0.1 only: on port 48700 from the
+  command line, on a free port when an agent opens it. The address it prints
+  carries a token made for this start after `#`, which the browser never sends in
+  a request; the data is answered only to requests carrying it (or, from the
+  command line, the session cookie its one-time code opened), only for a Host
+  header naming the loopback address, and only to GET. Asking a running dashboard
+  for a code, or to stop, takes a proof made with the store's key file, which only
+  its owner can read. Another user of the same machine can reach the port but not
+  the data. `--no-browser` prints the address without opening it. From the
+  command line, the address with the token and the one with the sign-in code are
+  printed only to a terminal, or with `--no-browser`: a shortcut starts the
+  dashboard without a terminal, and its output may go to a system log other
+  accounts can read, so there the address is printed without them. The browser is
+  not started with that address on its command line, which other accounts can
+  read: it is given a page only its owner can read, which sends it on. A browser
+  installed as a snap or flatpak on Linux keeps its own temporary folder and may
+  not find that page; open the printed address instead.
+- **How it is laid out**: two layouts, chosen in the settings (the gear at the
+  foot of the side panel) and kept in the browser. *Standard*, the default, is
+  one side panel of the views, grouped under headings (the overview; records:
+  memories, episodes and profiles; connections: entities and the network; and
+  manage: the store's status and the recall log), over the logical directory; a memory opens in a drawer beside the
+  list, so the list does not move. The list behind the drawer is dimmed, and a
+  click on it closes the drawer. Under the views, a line names the key that opens
+  the command palette: ⌘K on a Mac, Ctrl+K elsewhere. *Tabbed* puts a
+  column of icons on the left (the same views in the same groups), a side panel that browses the logical directory or
+  searches, and tabs: each memory opens in a tab of its own, and each tab has its
+  own back and forward (Alt+← / Alt+→). Switching keeps the memory that is open.
+  In both, Ctrl or ⌘ with K, O or P opens the command palette, and a record opens
+  with its text first: a line of when and where it was stored sits above the text,
+  and its other attributes follow it.
+- **Times** are shown in the viewer's time zone, which the settings name at
+  their foot. A stored time is read as the moment it names, with its own offset;
+  one stored without an offset is read as UTC. *Today* and *Yesterday* over the
+  list are the viewer's days.
+- **Search**, in the tabbed layout's side panel, finds memories whose text holds every word typed,
   and shows the lines that matched. `"a phrase"` matches as written and `-word`
   leaves out memories holding the word. `path:` matches agent/project/channel,
   `agent:` the agent, `tag:` an entity's name or alias that the memory mentions,
-  `line:` words that must share a line, and `month:` the start of the timestamp
-  (`month:2026-10`). `[locked]`, `[recalled]` and `[vector]` keep memories that
+  `line:` words that must share a line, and `month:` the start of the record's
+  time in UTC (`month:2026-10`). `[locked]`, `[recalled]` and `[vector]` keep memories that
   are locked, have been recalled, or hold a vector; `[project:x]` and
   `[channel:x]` keep that exact project or channel. Aa matches case, and the
-  panel's own settings sort the results by newest, oldest or most recalled.
-- **The network opens on every memory**, each a point, as a notes app's graph
-  view draws every note (the next item but one). Three other lenses draw groups
-  instead. *Folders* makes each agent, project, channel and month a point as
-  large as the memories it holds; past 1,500 points the months are left out. *Entities* makes each declared entity a point as large as the
-  memories that mention it, joined by declared relations and by being mentioned
-  in the same memory. *Similar groups* sorts the memories by their stored vectors
-  with seeded spherical k-means (about √(n/2) groups, the best of four starts,
-  so the same store groups the same way) and names each group by quoting the
-  start of the memory nearest its centre; no model is called. Groups are joined
-  to the three whose centres are nearest. Only vectors of the most common width
-  are grouped, and a store with more than 20,000 of them is not grouped yet.
-  Selecting a point draws all of its own memories.
-- **How it looks**: on a dark ground, memories are small plain dots and each
+  panel's own settings sort the results by newest, oldest or most recalled. A
+  search holds up to 16 words, operator values and properties together, in up to
+  500 characters, since each word is looked for in every memory; a longer one is
+  not run, and the panel says so.
+- **The network is of memories**: the newest 5,000 memories, each a point, as a
+  notes app's graph view draws its notes (the next item but one), or the memories
+  of a folder, a month, an entity or a group of similar memories when a link
+  narrows it. Where there are more, it says how many of how many it draws.
+- **How it looks**: on a ground that follows the theme (graphite marks on light
+  grey, or light marks on a night ground), memories are small plain dots and each
   agent is a flat dot carrying a figure (stripes, a crescent, a ring, dots or
   quarters) chosen from its id, so the same agent looks the same on every load.
   Colour marks only the point pointed at and its lines, or every agent when
   *Colour by agent* is on. Agents are always named; other names appear as the
   view comes closer. In a picture of
-  more than 1,000 points the dots are drawn brighter over the lines. The setting
+  more than 1,000 points the dots are drawn stronger over the lines. The setting
   *Avoid clusters of dots* draws them small and faint instead, with the lines as
   the subject, for people who find dense fields of dots unpleasant to look at.
 - **The memories** are drawn as points joined by three kinds of line, each
@@ -590,13 +844,25 @@ python -m cpersona.dashboard --db ~/.claude/cpersona.db
   mentions, and relations between entities and memories); similar content, each
   memory to its 3 nearest memories by stored embedding at cosine 0.55 or more,
   which the server computes and no agent declared; and each agent to its
-  memories. A folder's view draws every memory in the folder, as a notes app
-  draws every note; the nearest neighbours are found 1,024 rows at a time, so the
+  memories. A folder's view draws the folder's memories up to the newest 5,000,
+  since each one drawn is compared with every other; the nearest neighbours are
+  found 1,024 rows at a time, so the
   similarities held at once grow with the folder rather than with its square, and
   the page carries no memory text (a selected point fetches its own). Past 1,000
-  points the page sums the push between points by Barnes–Hut, shows the picture
-  after a short warm-up and lets it settle on screen, and starts with the lines
-  from agents to their memories hidden. "See it in the network" on a memory draws that memory and the
+  points the page sums the push between points by Barnes–Hut and starts with the
+  lines from agents to their memories hidden. Nothing is settled before the first
+  frame: a picture seen before is drawn where it was left, its new points find
+  their place on screen while the rest hold still, and a first view settles on
+  screen and is framed as it goes. The server keeps the last picture of each
+  folder for each viewer. When the store has changed since, it answers with the
+  kept picture at once and computes a new one in the background for the next
+  request, so a memory stored a moment ago can be missing from one opening; a
+  kept picture is computed again at least every ten minutes. Reading the
+  overview starts the whole store's picture in the background, so the network is
+  usually ready when it is opened. The page in turn fetches the whole store's
+  network as soon as it has opened and keeps the last few networks it fetched:
+  opening one draws the kept one at once and fetches it again behind the drawing,
+  for the next opening. "See it in the network" on a memory draws that memory and the
   memories reached from it in two nearest-neighbour steps across the whole
   store. Vectors are compared only with vectors of the same width, are held in
   the process serving the dashboard for up to five minutes while the store keeps the same
@@ -608,9 +874,40 @@ python -m cpersona.dashboard --db ~/.claude/cpersona.db
   recently: on the next load they start there, a point added since starts beside
   the points it is tied to, and only the new points move while they settle. The
   positions are kept per database file name and picture, in that browser only.
-- Episodes, entities and recall traces are not shown yet, and nothing is edited
-  from the page. Store health appears only when an agent opened the page: started
-  from a terminal, the dashboard cannot judge it from the file alone.
+- **Episodes and entities** are listed and opened as memories are: in the drawer
+  in the standard layout, in a tab of their own in the tabbed one. Episodes come
+  the latest conversation first, searched in their summaries and keywords; an
+  episode shows when the conversation took place, whether its topic was
+  concluded, and the entities declared as mentioned in it. Entities come the most
+  mentioned first, searched in their names and aliases; an entity shows the
+  memories and episodes that mention it and the relations it takes part in, and
+  each of those opens from there. A record a relation names that cannot be read
+  (outside what the viewer may see, or gone) is named as not found rather than
+  shown.
+- **Profiles**: each agent's profile, the summary it keeps of its user, in full
+  with when it was written and its length against the cap a write is cut to. A
+  recall sends an agent's own profile with every answer; one written for a named
+  user is marked as not sent. Choosing an agent in the memory list shows that
+  agent's profile above its memories.
+- **Store status**: what the store's own files say, read without the server: how
+  many memories and episodes have no embedding (a vector search cannot reach
+  them), the schema, the file's size and last write, whether each index file is
+  there, and the calibration file's values (the threshold and gates for every
+  agent and for each; a gate stored without a value is marked). Opened by an
+  agent, it adds the server's check, notes included.
+- **Recall log**: the recalls and reconstructs a server recorded with
+  `CPERSONA_RECALL_LOG=true` (off by default; see [Configuration](configuration.md)),
+  newest first. One opens on what it returned and how that was formed: the
+  candidates each search found, the merged order, which the quality gate dropped
+  and why, and what was cut at a score drop or by count, each with the start of
+  the record it names. The page reads the log as recorded and never re-runs a
+  recall, so it shows what the agent received. A memory opened in the drawer
+  offers the recalls whose trace names it, and the filter takes a reference
+  (`mem:12`) as well as query text. A viewer of a shared server sees only the
+  rows of the agents they read.
+- Nothing is edited from the page. The server's check appears only when an agent
+  opened the page: started from a terminal, the dashboard cannot judge it from
+  the file alone.
 
 ## Maintenance cadence
 

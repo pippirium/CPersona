@@ -10,19 +10,12 @@ are column-scoped and content-guarded; these tests pin both sides of the fix:
 - the v12 -> v13 migration must replace the old trigger definitions in place.
 """
 
-import os
-import tempfile
-
 import pytest
 import pytest_asyncio
 
-# Hermetic DB + embeddings-off before importing any cpersona module.
-_tmpdir = tempfile.mkdtemp()
-os.environ["CPERSONA_DB_PATH"] = os.path.join(_tmpdir, "test_fts_au_churn.db")
-os.environ["CPERSONA_EMBEDDING_MODE"] = "none"
-
-from cpersona import database  # noqa: E402
-from cpersona.database import get_db  # noqa: E402
+# tests/conftest.py pins a scratch database and CPERSONA_EMBEDDING_MODE=none for the run.
+from cpersona import database
+from cpersona.database import get_db
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -130,14 +123,79 @@ async def test_trigger_definitions_are_column_scoped():
         assert needle in rows[0][0]
         assert "WHEN" in rows[0][0]
 
+    # The WHEN clause must actually guard on a content change. An UPDATE that
+    # names the indexed column but writes the same value back (an ORM-style
+    # full-row save) passes the UPDATE OF filter, so only the guard keeps it
+    # from rewriting the whole trigram posting on every save.
+    mid = await _insert_memory(db, "alpha beta gamma delta content")
+    before = await _fts_index_writes(db)
+    for _ in range(5):
+        await db.execute("UPDATE memories SET content = content WHERE id = ?", (mid,))
+        await db.commit()
+    assert await _fts_index_writes(db) == before
+
+    cur = await db.execute(
+        "INSERT INTO episodes(agent_id, summary, keywords) "
+        "VALUES ('t', 'session summary', 'kw1 kw2')"
+    )
+    await db.commit()
+    eid = cur.lastrowid
+    ep_sql = "SELECT COALESCE(sum(length(block)), 0) FROM episodes_fts_data"
+    ep_before = (await db.execute_fetchall(ep_sql))[0][0]
+    for _ in range(5):
+        await db.execute(
+            "UPDATE episodes SET summary = summary, keywords = keywords WHERE id = ?",
+            (eid,),
+        )
+        await db.commit()
+    assert (await db.execute_fetchall(ep_sql))[0][0] == ep_before
+
+    # The guard must still let a change to either indexed column through: a
+    # guard that only compares summary would leave a keywords-only edit
+    # unsearchable under its new keyword and still findable under the old one.
+    await db.execute(
+        "UPDATE episodes SET keywords = 'zebra quokka' WHERE id = ?", (eid,)
+    )
+    await db.commit()
+    hits_new = await db.execute_fetchall(
+        "SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH '\"quokka\"'"
+    )
+    hits_old = await db.execute_fetchall(
+        "SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH '\"kw1\"'"
+    )
+    assert [r[0] for r in hits_new] == [eid]
+    assert hits_old == []
+
+    # The same holds for a summary-only edit: a guard that only compares
+    # keywords would keep the episode findable under its old summary and
+    # unsearchable under the new one.
+    await db.execute(
+        "UPDATE episodes SET summary = 'narwhal pelican' WHERE id = ?", (eid,)
+    )
+    await db.commit()
+    hits_new = await db.execute_fetchall(
+        "SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH '\"narwhal\"'"
+    )
+    hits_old = await db.execute_fetchall(
+        "SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH '\"session\"'"
+    )
+    assert [r[0] for r in hits_new] == [eid]
+    assert hits_old == []
+    # The keywords written by the previous edit must survive a summary-only
+    # reindex, so the episode is still found under them.
+    hits_kw = await db.execute_fetchall(
+        "SELECT rowid FROM episodes_fts WHERE episodes_fts MATCH '\"quokka\"'"
+    )
+    assert [r[0] for r in hits_kw] == [eid]
+
 
 @pytest.mark.asyncio
-async def test_v12_to_v13_migration_replaces_triggers():
+async def test_v12_to_v13_migration_replaces_triggers(tmp_path):
     """A DB stamped at v12 with the old broad triggers gets them swapped for
     the column-scoped definitions on the next boot."""
     import aiosqlite
 
-    path = os.path.join(_tmpdir, "migrate_v12.db")
+    path = str(tmp_path / "migrate_v12.db")
     old_au = (
         "CREATE TRIGGER memories_fts_au AFTER UPDATE ON memories BEGIN "
         "INSERT INTO memories_fts(memories_fts, rowid, content) "

@@ -15,11 +15,8 @@ import tempfile
 import pytest
 import pytest_asyncio
 
-# Hermetic DB + embeddings-off before importing any cpersona module.
-_tmpdir = tempfile.mkdtemp()
-os.environ["CPERSONA_DB_PATH"] = os.path.join(_tmpdir, "test_v2437.db")
-os.environ["CPERSONA_EMBEDDING_MODE"] = "none"
-
+# conftest.py pins a scratch database and CPERSONA_EMBEDDING_MODE=none before
+# cpersona is imported, so this module sets neither.
 from cpersona import session  # noqa: E402
 from cpersona import checks  # noqa: E402
 from cpersona import checkup  # noqa: E402
@@ -678,6 +675,15 @@ async def test_the_echoed_health_check_list_keeps_the_callers_order():
     )
 
     assert result["checks_run"] == ["duplicate_content", "empty_content"]
+
+    # The order above is also the alphabetical and the registry order, so a list
+    # rebuilt in either of those orders would pass it. This order matches neither
+    # of them nor their reverses: only an echo that follows the caller keeps it.
+    result = await maintenance_handlers.do_check_health(
+        checks=["empty_content", "duplicate_content", "invalid_json", "empty_content"]
+    )
+
+    assert result["checks_run"] == ["empty_content", "duplicate_content", "invalid_json"]
 
 
 # --------------------------------------------------------------------------

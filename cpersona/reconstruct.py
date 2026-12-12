@@ -198,7 +198,19 @@ _LITE_ENVELOPE = ("bounds", "effective_budget", "used_budget", "reserved_omitted
 # Neither mode changes the response of a call that names neither.
 MODE_LITE = "lite"
 MODE_PRO = "pro"
+#: The response with no token cap, asked for by name: what a call to the tool that named
+#: no mode received until 2.7. Here it is the same as mode=None.
+MODE_FULL = "full"
 MODE_CAPS = {MODE_LITE: 3000, MODE_PRO: 5000}
+MODE_NAMES = (*MODE_CAPS, MODE_FULL)
+#: bug-988: the characters of quoted text one token of a mode's cap is taken to hold at
+#: most. A prefix of the payload sequence longer than the cap times this is over the cap
+#: and is neither assembled nor tokenized to learn so: under Pro the sequence is every
+#: passage of every head, and the whole of it was tokenized before the cap's search
+#: began. Generated prose, code, lists and Japanese measured 0.9 to 4.5 characters a
+#: token as the response serializes them; text of long runs of spaces or rule lines can
+#: hold more, and a response of such text is cut shorter than its cap.
+MODE_CHARS_PER_TOKEN = 16
 # Every call asks its candidate recall for one keyword seat (memory_handlers._do_recall):
 # the row only the keyword arms found that holds the most of the question's parts. A mode
 # has asked since 2.6.9; a call that names no mode asks since 2.6.12 (bug-808): on a small
@@ -260,6 +272,11 @@ CAP_BELOW_MINIMUM = "cap_below_minimum"
 #: session when it attaches it, so every response this module returns after that
 #: recall carries them (bug-436), an error included.
 _NOTICES = ("advisory", "update", "suggestion", "time_cue")
+#: Those of them that speak to the person about the store or the server, once a session
+#: or once a day, rather than about this answer. A mode's cap does not count them: the
+#: answer that happened to carry one lost an item to it, and the next one did not.
+#: `time_cue` answers the call's own argument, so it is part of the answer and counted.
+_SESSION_NOTICES = ("advisory", "update", "suggestion")
 
 
 def _compact_item(item: dict) -> dict:
@@ -573,10 +590,7 @@ async def _read_candidates(agent_id: str, candidates: list[_Candidate]) -> dict[
             for offset in range(0, len(ids), 500):
                 batch = ids[offset:offset + 500]
                 placeholders = ",".join("?" for _ in batch)
-                cursor = await db.execute(
-                    f"SELECT {columns} FROM {table} WHERE agent_id = ? AND id IN ({placeholders})",
-                    [agent_id, *batch],
-                )
+                cursor = await db.execute(_rows_by_id_statement(table, columns, placeholders), [agent_id, *batch])
                 for row_id, project, channel, *times in await cursor.fetchall():
                     by_id[row_id].context = (project or "", channel or "")
                     if times:
@@ -676,7 +690,8 @@ def walk(
     cluster, `(ref, why, hops)` in the written order -- fewer hops first, then the
     more recently declared relation, then the lower record id -- and, per cluster,
     the bounds that cut it: `max_hops` when a relation was left unfollowed at the
-    hop bound or at the loader's entity bound (`associations.NEIGHBOURHOOD_MAX_ENTITIES`),
+    hop bound or at one of the loader's bounds (`associations.NEIGHBOURHOOD_MAX_ENTITIES`,
+    `associations.NEIGHBOURHOOD_MAX_RELATIONS`),
     `max_evidence` when a reached entity had more records than the
     graph read held (see `associations.walk_graph`).
 
@@ -709,8 +724,8 @@ def walk(
             frontier = sorted(step)
         if any(other not in distance for entity in frontier for _, _, other, _ in graph.adjacency.get(entity, ())):
             cuts[position].add(BOUND_HOPS)
-        # An entity the loader did not expand, stepped onto within the hop bound: the
-        # loader's entity bound cut the walk here, and a relation went unfollowed.
+        # An entity the loader did not expand, stepped onto within the hop bound: one
+        # of the loader's bounds cut the walk here, and a relation went unfollowed.
         if any(entity in graph.unexpanded for entity in distance):
             cuts[position].add(BOUND_HOPS)
         best: dict[str, tuple] = {}
@@ -997,6 +1012,23 @@ def _int8_cosines(block_rows: list[tuple], query_vec) -> list[float] | None:
     return [float(c) for c in cosines]
 
 
+def _rows_by_id_statement(table: str, columns: str, marks: str) -> str:
+    """One agent's rows of ``table`` among the ids ``marks`` binds, read by primary key.
+
+    `+agent_id`: the unary plus keeps the planner from constraining an index that
+    leads with agent_id by this term, so the ids stay the access path (bug-1035).
+    Without it, and with no table statistics (nothing in this package runs ANALYZE),
+    four or more ids are answered by walking every row of the agent through such an
+    index. For a read of the stored text that index is idx_memories_dedup_content,
+    which holds the text itself, so each statement read every text the agent has
+    stored to return a handful. Measured for twenty ids of one agent: 8.65 ms at
+    10,000 memories and 43.24 ms at 50,000 under SQLite 3.53.1, and 91.92 ms at
+    9,923 under SQLite 3.40.1, against 0.02 to 0.08 ms by key. The lost-embedding
+    probe in vector.py carries the same plus for the same reason (bug-417).
+    """
+    return f"SELECT {columns} FROM {table} WHERE +agent_id = ? AND id IN ({marks})"
+
+
 async def _current_sets(
     agent_id: str, node_claims: list[_Candidate], block_claims: list[_Candidate]
 ) -> tuple[dict[str, tuple[str, list[tuple]]], set[str], dict[str, tuple[str, list[tuple]]]]:
@@ -1037,8 +1069,7 @@ async def _current_sets(
                 marks = ",".join("?" for _ in batch)
                 texts = dict(
                     await db.execute_fetchall(
-                        f"SELECT id, {column} FROM {table} WHERE agent_id = ? AND id IN ({marks})",
-                        [agent_id, *batch],
+                        _rows_by_id_statement(table, f"id, {column}", marks), [agent_id, *batch]
                     )
                 )
                 ends: dict[int, list[int]] = {}
@@ -1135,9 +1166,9 @@ def _block_quote(claim: _Candidate, entry: tuple, query_bits, query_grams: set[s
     complete evidence.
 
     The expand carries the revision of the text these offsets were measured in.
-    A block range validates itself (the triggers drop a record's blocks when its
-    text changes), and the revision is what makes that refusal legible rather
-    than leaving a caller to infer it from an empty answer.
+    The triggers drop a record's blocks when its text changes, but the rebuild
+    brings the same indices back over the new text, so the revision is what
+    refuses a rewritten record rather than serving it under the old range.
     """
     text, block_rows = entry
     ranked = rank_blocks(text, block_rows, query_bits, query_grams, query_vec)
@@ -1226,7 +1257,14 @@ def _quote(
             # The quote is the start of a node several times its length. Reading the
             # rest of that node is the cheapest next step, so it is handed over as the
             # argument get_contents takes, rather than left to be assembled from `node`.
-            quote["expand"] = {"ref": claim.ref, "node": quote["node"]["index"]}
+            # bug-831: with the revision of the text the node was cut from. A rewrite
+            # drops the record's nodes, but the rebuild brings the same indices back
+            # over different characters, so the index alone cannot refuse it.
+            quote["expand"] = {
+                "ref": claim.ref,
+                "node": quote["node"]["index"],
+                "revision": blocks.text_revision(text),
+            }
         else:
             quote["node_unavailable"] = NODES_NOT_CURRENT if claim.ref in not_current else NODES_NONE
     return quote
@@ -1374,8 +1412,20 @@ def returned_walk_cuts(walk_cuts: list[set], positions: list[int], returned: int
     return set().union(*(walk_cuts[p] for p in positions[:returned]))
 
 
+#: bug-972: the blocks the context walks of one record may span, per block of the record,
+#: before they stop; the walk that reaches that total still runs. A walk spans at most the
+#: blocks within the context limit, and those of a record of short lines that ended no
+#: sentence each spanned hundreds. On generated records of prose, code, lists, short lines
+#: and notes mixing them, the walks the loop still runs spanned about one block per block,
+#: and at most about 11 where qualifiers led the sentences; past the bound the blocks
+#: ranked after give no passage. excerpts.fill_ranges bounds its walks by the same factor
+#: (bug-1031).
+PASSAGE_WALK_FACTOR = 16
+
+
 def record_passages(
-    claim: _Candidate, block_entry: tuple | None, query_bits, query_grams: set[str], query_vec, cap: int
+    claim: _Candidate, block_entry: tuple | None, query_bits, query_grams: set[str], query_vec, cap: int,
+    divide_short: bool = False,
 ) -> tuple[str, str, list[tuple]]:
     """The candidate passages of one head record, best first inside the record (2.6.5a1).
 
@@ -1386,13 +1436,26 @@ def record_passages(
     int8 cosine of the block that produced it, or None. A range longer than ``cap`` is
     cut to its first ``cap`` characters and ``cut_from`` names the end it was cut from.
     A record no longer than ``cap`` is one passage, whole; one that divides into a single
-    block is its start, as a head quote is.
+    block is its start, as a head quote is. The walks of one record stop once they have
+    spanned PASSAGE_WALK_FACTOR blocks per block (bug-972): the walk that reaches that
+    total still runs, and the blocks ranked after it are not walked and give no passage.
+
+    ``divide_short`` (mode lite, for every item but the first) divides a record no longer
+    than ``cap`` too, when its current block set has two blocks or more: its passages are
+    ranked as a longer record's are, and none is cut, since the whole record fits one
+    quote. A record of one block stays one passage, whole, and carries that block's
+    cosine, so that it competes in the evidence order. A record with no current block set
+    stays whole and unscored.
     """
     # The stored text, as a filled head quote measures it (bug-456): an episode is shown with a
     # label its stored summary does not hold, and the spans are offsets into the stored text.
     text = _stored_text(claim) if block_entry is None else block_entry[0]
-    if len(text) <= cap:
-        return text, "whole", [(0, len(text), None, None)]
+    if len(text) <= cap and not (divide_short and block_entry is not None and len(block_entry[1]) > 1):
+        cosine = None
+        if divide_short and block_entry is not None:
+            cosines = _int8_cosines(block_entry[1], query_vec)
+            cosine = max(cosines) if cosines else None
+        return text, "whole", [(0, len(text), cosine, None)]
     if block_entry is not None:
         rows, basis, bits, vec = block_entry[1], "blocks", query_bits, query_vec
     else:
@@ -1413,11 +1476,41 @@ def record_passages(
     # taken range is skipped before its range is computed: that range would overlap and
     # be thrown away, and a record of short lines spent a context walk on every block.
     governed: list[tuple[int, int]] = []
+    # bug-972: a walk that is sure to reach a taken range is skipped too, since a walk's
+    # range only grows. A walk extends backwards through every block that ends no
+    # sentence, so it reaches the taken range before its block when no block from that
+    # range's last block on ends a sentence and the context limit allows. A walk that
+    # reaches the start of its sentence stops there unless the sentence starts with a
+    # qualifier, then extends forwards through every block that ends no sentence, so it
+    # reaches the taken range after its block when no block from its sentence's start up
+    # to that range ends a sentence either. Every other walk runs, and a record's walks
+    # stop once they have spanned PASSAGE_WALK_FACTOR blocks per block.
+    starts = [start for start, _ in spans]
+    stops = [i for i, (start, end) in enumerate(spans) if blocks._ends_a_sentence(text[start:end])]
+    limit, walked = blocks.BLOCK_CONTEXT_CHARS, 0
     for n, row in enumerate(ranked):
         before = bisect.bisect_left(governed, (row[2],))
         if before and governed[before - 1][1] > row[1]:
             continue
+        # The first sentence end at or after this block; the one before it is stops[stop - 1].
+        stop = bisect.bisect_left(stops, row[0])
+        if before:
+            last = bisect.bisect_left(starts, governed[before - 1][1]) - 1
+            if (not stop or stops[stop - 1] < last) and row[2] - starts[last] <= limit:
+                continue
+        if before < len(governed):
+            first = bisect.bisect_left(starts, governed[before][0])
+            begin = stops[stop - 1] + 1 if stop else 0
+            if (
+                (stop == len(stops) or stops[stop] >= first)
+                and spans[first][1] - starts[begin] <= limit
+                and not (begin and blocks._starts_with_qualifier(text[starts[begin] : starts[first]]))
+            ):
+                continue
+        if walked >= PASSAGE_WALK_FACTOR * len(spans):
+            break
         start, end, _ = blocks.context_range(text, spans, row[0])
+        walked += bisect.bisect_left(starts, end) - bisect.bisect_left(starts, start)
         before = bisect.bisect_left(governed, (end,))
         if before and governed[before - 1][1] > start:
             continue
@@ -1480,6 +1573,24 @@ def whole_order(records: list[list[tuple]], whole: list[bool]) -> list[tuple[int
     order = evidence_order(records)
     firsts = sorted((entry for entry in order if whole[entry[0]]), key=lambda entry: entry[0])
     return firsts + [entry for entry in order if not whole[entry[0]]]
+
+
+def whole_floor(records: list[tuple], floor_items: int, first_only: bool) -> list[bool]:
+    """Which of ``records`` (``record_passages`` results, in item order) join the floor of
+    the "whole" sequence: a record quoted whole among the first ``floor_items`` items.
+
+    Without ``first_only`` (every call but mode lite) the floor holds every record quoted
+    whole within the reach. With it (mode lite) a record still whole after the first item
+    is one of two kinds. A record of one block carries that block's cosine and is left to
+    the evidence order, where it competes as a passage does. A record with no block set
+    has no score to compete with and keeps its place in the floor, so a store with no
+    block index answers as the floor of every short record does. The first item's record
+    is never divided and carries no score, so it always joins the floor.
+    """
+    return [
+        basis == "whole" and i < floor_items and (not first_only or passages[0][2] is None)
+        for i, (_, basis, passages) in enumerate(records)
+    ]
 
 
 def held_long_last(
@@ -1646,6 +1757,7 @@ async def do_reconstruct(
     lite: bool = False,
     mode: str | None = None,
     envelope: dict | None = None,
+    trace_sink: dict | None = None,
 ) -> dict:
     """Assemble recall items from the candidate pool the recall process produced.
 
@@ -1666,11 +1778,11 @@ async def do_reconstruct(
     from . import providers
     from .memory_handlers import RECALL_LIBRARY_MAX_LIMIT
 
-    if mode is not None and (lite or mode not in MODE_CAPS):
+    if mode is not None and (lite or mode not in MODE_NAMES):
         message = (
             "pass mode or lite, not both: lite=true is mode \"lite\""
             if lite
-            else f"mode must be one of {sorted(MODE_CAPS)}"
+            else f"mode must be one of {sorted(MODE_NAMES)}"
         )
         return error_response(message, items=[], returned_count=0)
     # Half of a surrogate pair cannot be bound as text, so the first search that
@@ -1682,6 +1794,8 @@ async def do_reconstruct(
         return error_response(surrogate, items=[], returned_count=0)
     if lite:
         mode = MODE_LITE
+    if mode == MODE_FULL:
+        mode = None
     # The providers this reconstruction runs with, read once (cpersona/providers.py).
     p = providers.active()
     # The time cue (docs/RECALL_PROCESS_DESIGN.md §2) is the candidate recall's: it
@@ -1720,14 +1834,22 @@ async def do_reconstruct(
     bounds_max_evidence = min(requested_evidence, associations.TRAVERSE_MAX_LIMIT)
     bound_lowered = hops_lowered or bounds_max_evidence < requested_evidence
 
+    # The recall log (recall_log.py) records the trace of a call that did not ask for
+    # one: the call runs traced, the caller receives exactly the untraced response, and
+    # the trace goes to `trace_sink` instead.
+    traced = trace or trace_sink is not None
+
     def _shaped(response: dict) -> dict:
         """The response as the caller receives it without the trace: compact, and under a
         mode its cap fields. The trace is an audit and is not held to the cap."""
         out = _compact({k: v for k, v in response.items() if k != "trace"}, bound_lowered=bound_lowered, mode=mode)
         if mode:
+            notices = {key: out.pop(key) for key in _SESSION_NOTICES if key in out}
             out.update(envelope or {})
             out["cap"] = MODE_CAPS[mode]
             _settle_tokens(out)
+            # After the count, so the cap cuts the same prefix with a notice as without.
+            out.update(notices)
         return out
 
     # Stage 1: the declared names and aliases of the entities the query mentions go
@@ -1738,6 +1860,9 @@ async def do_reconstruct(
     # bug-474 / bug-494: the candidate recall runs with this reconstruction's provider
     # set and the cue it already read, and hands back the query vector it embedded.
     recalled_vec: list = []
+    # bug-832: whether the gate refused every row it was handed. gate_fallback says so
+    # only where the rescue runs, which the default configuration never does.
+    gate_seen: dict = {}
     recall_result = await p.reconstruct_candidates.candidates(
         agent_id,
         query,
@@ -1754,12 +1879,14 @@ async def do_reconstruct(
         **({"lexical_terms": cue_terms} if cue_terms else {}),
         # The recall trace of the call this reconstruction rests on
         # (docs/RECALL_PROCESS_DESIGN.md §1.1), returned as trace.recall.
-        **({"trace": True} if trace else {}),
+        **({"trace": True} if traced else {}),
         **({"time_cue": parsed_cue} if parsed_cue is not None else {}),
         providers_=p,
         query_vec_out=recalled_vec,
+        gate_out=gate_seen,
     )
     messages = recall_result.get("messages", [])
+    below_gate = bool(recall_result.get("gate_fallback") or gate_seen.get("refused_all"))
 
     # do_recall emits its ranked list reversed (most relevant LAST), so that a
     # consumer trimming a payload keeps the valuable end. Rank 0 is most relevant.
@@ -1805,7 +1932,7 @@ async def do_reconstruct(
             response[notice] = recall_result[notice]
     if recall_result.get("gate_fallback"):
         response["gate_fallback"] = True
-    if trace:
+    if traced:
         response["trace"] = {"candidate_refs": [c.ref for c in candidates], "clusters": []}
         if cue_report:
             response["trace"]["cues"] = cue_report
@@ -1815,7 +1942,7 @@ async def do_reconstruct(
         response["shortfall_reason"] = (
             "count_zero" if effective_count == 0 else (
                 SHORTFALL_BELOW_QUALITY_THRESHOLD
-                if recall_result.get("gate_fallback")
+                if below_gate
                 else SHORTFALL_NO_RELEVANT_EVIDENCE
             )
         )
@@ -1824,6 +1951,8 @@ async def do_reconstruct(
                 shaped = _shaped(response)
                 response.update(mode=mode, cap=shaped["cap"], used_tokens=shaped["used_tokens"])
             return response
+        if trace_sink is not None:
+            trace_sink["trace"] = response["trace"]
         return _shaped(response)
 
     spans = await _read_candidates(agent_id, candidates)
@@ -1836,7 +1965,7 @@ async def do_reconstruct(
         grouped.setdefault(uf.find(i), []).append(i)
     clusters = [sorted(members) for _, members in sorted(grouped.items())]
     response["reconstruction"]["cluster_count"] = len(clusters)
-    if trace:
+    if traced:
         response["trace"]["clusters"] = [[candidates[i].ref for i in group] for group in clusters]
 
     why_by_ref = {candidates[i].ref: uf.why[i] for i in uf.why}
@@ -1868,7 +1997,9 @@ async def do_reconstruct(
         # The default budget fits one head per item of the window; the held places
         # are items too, so the default is taken for both. A budget the caller or an
         # operator named is not widened (resolve_budget takes it as given) -- it
-        # bounds the payload, and the held items, being last, are cut first.
+        # bounds the payload, and the held items, being last, are cut first -- in item
+        # order. Under a mode a held item with a short record joins the floor of records
+        # shown whole and can be quoted before a window item's passage (bug-580, below).
         effective_budget, budget_policy = resolve_budget(budget, effective_count + len(held), mode_budget)
         response["effective_budget"], response["budget_policy"] = effective_budget, budget_policy
     # Under a mode the walk is not followed: its evidence would count against the
@@ -1953,7 +2084,7 @@ async def do_reconstruct(
     # few indices only -- the fused values are not calibrated across records), so the runner-up
     # is a place to read next, not a confidence.
     # Kept per entry, so the trace lists the entries a response quotes, as it always has.
-    entry_orders: list[dict | None] = [({} if trace else None) for _ in entries_claims]
+    entry_orders: list[dict | None] = [({} if traced else None) for _ in entries_claims]
 
     # What the budget does not shape is quoted once: every item's other claims, and,
     # outside the evidence sequences, every head. Which of them a response carries is
@@ -1986,16 +2117,32 @@ async def do_reconstruct(
             ]
         )
     if in_sequence:
+        # Mode lite quotes only the first item's record whole; the records of later items
+        # are divided (record_passages, divide_short) and their passages compete in the
+        # evidence order. Every other call keeps the floor of short records (pro: the first
+        # PRO_WHOLE_FLOOR_ITEMS items). Measured on unused questions of a private pack of real
+        # agent memories, lite answered more questions than with the floor of every short
+        # record, and on questions the memories cannot answer it did not fall below pro.
+        first_only = mode == MODE_LITE
         records = [
-            record_passages(head, block_sets.get(head.ref), query_bits, query_grams, query_vec, head_cap)
-            for _, head, _ in entries_claims
+            record_passages(
+                head, block_sets.get(head.ref), query_bits, query_grams, query_vec, head_cap,
+                divide_short=first_only and position > 0,
+            )
+            for position, (_, head, _) in enumerate(entries_claims)
         ]
         record_sets = [passages for _, _, passages in records]
         if sequence == SEQUENCE_WHOLE:
+            # bug-580: the floor takes held items too, deliberately. A held item whose
+            # record is short is quoted whole after the window's short records and ahead
+            # of the passages of its longer ones, so it can leave out a window item the
+            # call would otherwise have returned. That is the order the registered tests
+            # of 2.6.9 (lite and pro) and 2.6.13 (pro) measured; held items after every
+            # window passage would leave lite's 2,800 characters almost nothing for the
+            # keyword seat, whose record the window does not hold. Pro's 15 default items
+            # put its held items past the first 10 the floor reaches.
             floor_items = PRO_WHOLE_FLOOR_ITEMS if mode == MODE_PRO else len(records)
-            order = whole_order(
-                record_sets, [basis == "whole" and i < floor_items for i, (_, basis, _) in enumerate(records)]
-            )
+            order = whole_order(record_sets, whole_floor(records, floor_items, first_only))
         else:
             order = evidence_order(record_sets)
         if mode == MODE_PRO:
@@ -2035,7 +2182,7 @@ async def do_reconstruct(
         out["bounds"] = {k: (list(v) if isinstance(v, list) else v) for k, v in bounds.items()}
         out["reconstruction"] = dict(response["reconstruction"])
         out["effective_budget"] = budget_chars
-        if trace:
+        if traced:
             out["trace"] = dict(response["trace"])
         # Which of entries_claims the quoted entries are: all of them, unless the evidence
         # sequence (2.6.5a1) left an item with no passage inside the budget.
@@ -2052,7 +2199,7 @@ async def do_reconstruct(
                 text, basis, passages = records[i]
                 head_quote = sequence_quote(entries_claims[i][1], text, basis, passages, taken[i])
                 entries.append((item_at[i], head_quote, quotes_at[i]))
-            if trace:
+            if traced:
                 picked = {(i, j) for i, js in taken.items() for j in js}
                 out["trace"]["sequence"] = {
                     "mode": sequence,
@@ -2105,7 +2252,8 @@ async def do_reconstruct(
             # Beside the window, not in it: returned_count may exceed effective_count by this.
             out["reserved_count"] = held_returned
         if len(held) > held_returned:
-            # Held items come last, so a budget that cuts anything cuts them first. Not a
+            # Held items come last in item order, so a budget that cuts heads in item order
+            # cuts them first (under a mode see bug-580 where the floor is drawn). Not a
             # short window, but a bound dropped them, and invariant 4 says which bound.
             out["reserved_omitted"] = len(held) - held_returned
         if effective_count == 0:
@@ -2121,7 +2269,7 @@ async def do_reconstruct(
                 SHORTFALL_BUDGET_EXHAUSTED
                 if window_cut
                 else SHORTFALL_BELOW_QUALITY_THRESHOLD
-                if recall_result.get("gate_fallback")
+                if below_gate
                 else SHORTFALL_EXHAUSTED_CANDIDATES
             )
         return out, positions
@@ -2135,13 +2283,19 @@ async def do_reconstruct(
         # step, which is always taken.
         limit = MODE_CAPS[mode]
         ends = [b for b in breakpoints if b <= effective_budget] or breakpoints[:1] or [effective_budget]
-        shaped = _shaped(final)
-        if shaped["used_tokens"] > limit:
+        # bug-988: a prefix longer than the cap can hold is over it untokenized. The search
+        # tries the same budgets in the same order; the first step is always tried.
+        ceiling = limit * MODE_CHARS_PER_TOKEN
+        shaped = _shaped(final) if len(ends) == 1 or ends[-1] <= ceiling else None
+        if shaped is None or shaped["used_tokens"] > limit:
             # `final` is the prefix of the last end: a budget past it adds no step.
             fits: tuple[dict, list[int], dict] | None = None
             low, high = 0, len(ends) - 2
             while low <= high:
                 middle = (low + high) // 2
+                if middle and ends[middle] > ceiling:
+                    high = middle - 1
+                    continue
                 attempt, attempt_quoted = assemble(ends[middle])
                 attempt_shaped = _shaped(attempt)
                 if attempt_shaped["used_tokens"] <= limit:
@@ -2174,7 +2328,7 @@ async def do_reconstruct(
                 else:
                     # Say what does not fit: the passage does, so naming it would send
                     # the caller after the wrong bound.
-                    notices = [key for key in _NOTICES if key in smallest]
+                    notices = [key for key in _NOTICES if key in smallest and key not in _SESSION_NOTICES]
                     detail = (
                         f"the smallest response is {smallest['used_tokens']} tokens, over mode {mode!r}'s cap of "
                         f"{limit} tokens: the first passage is {passage} tokens, and the rest is its head claim "
@@ -2193,7 +2347,7 @@ async def do_reconstruct(
                     **{key: response[key] for key in _NOTICES if key in response},
                 )
             final, quoted, shaped = fits
-    if trace:
+    if traced:
         node_orders: dict[str, list[int]] = {}
         for position in quoted:
             node_orders.update(entry_orders[position] or {})
@@ -2212,9 +2366,11 @@ async def do_reconstruct(
         except Exception as exc:  # noqa: BLE001
             logger.warning("reconstruct trace: coverage ledger not built: %s", type(exc).__name__)
             final["trace"]["coverage"] = {"error": type(exc).__name__}
-        if mode:
-            # Every field, and not held to the cap: `used_tokens` is what the same call
-            # returns without the trace.
-            final.update(mode=mode, cap=shaped["cap"], used_tokens=shaped["used_tokens"])
-        return final
+        if trace:
+            if mode:
+                # Every field, and not held to the cap: `used_tokens` is what the same call
+                # returns without the trace.
+                final.update(mode=mode, cap=shaped["cap"], used_tokens=shaped["used_tokens"])
+            return final
+        trace_sink["trace"] = final["trace"]
     return shaped if mode else _shaped(final)

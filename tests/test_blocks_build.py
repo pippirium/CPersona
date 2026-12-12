@@ -65,6 +65,14 @@ class _TempDB:
             (kind, parent_id),
         )
 
+    async def vectors(self, kind="mem", parent_id=None):
+        db = await database.get_db()
+        return await db.execute_fetchall(
+            "SELECT block_index, embedding_i8 FROM record_block_vectors "
+            "WHERE parent_kind = ? AND parent_id = ? ORDER BY block_index",
+            (kind, parent_id),
+        )
+
 
 @pytest.fixture
 def enabled(monkeypatch, fake_embedding_client):
@@ -109,6 +117,10 @@ async def test_building_is_disabled_without_a_client(monkeypatch):
     from cpersona import vector
 
     monkeypatch.setattr(config, "BLOCK_BUILD_ENABLED", True)
+    # A queue is present, so the missing client is the only reason left to say
+    # no. Without it the answer depends on whether an earlier test left a queue
+    # behind, and a check that ignored the client still passes when run alone.
+    monkeypatch.setattr(tasks, "_task_queue", tasks.MemoryTaskQueue())
     monkeypatch.setattr(vector, "_embedding_client", None)
     assert blocks.building_enabled() is False
 
@@ -241,15 +253,33 @@ async def test_a_failed_embedding_leaves_the_previous_set_intact(enabled, monkey
     """A partial set is never published: the request raises, the queue retries,
     and what was already stored is still what the search sees."""
     async with _TempDB() as tmp:
+        monkeypatch.setattr(config, "reported_embedding_model", lambda: "model-a")
         result = await memory_handlers.do_store(AGENT, {"content": MANY})
         await tmp.drain()
         before = await tmp.rows(parent_id=result["id"])
         assert before
+        # The set is its rows and their vectors; the re-rank reads the vectors.
+        vectors_before = await tmp.vectors(parent_id=result["id"])
+        assert [v[0] for v in vectors_before] == [r[0] for r in before]
 
         async def broken(texts):
             raise RuntimeError("the embedding server is down")
 
         monkeypatch.setattr(enabled, "embed", broken)
+
+        # A model swap leaves the text alone, so no trigger touches the set: the
+        # build must run (the set is no longer current) and then fail. A build
+        # that cleared the old set before embedding would leave the record with
+        # no blocks at all, and only this comparison against the stored set sees it.
+        monkeypatch.setattr(config, "reported_embedding_model", lambda: "model-b")
+        with pytest.raises(RuntimeError, match="embedding server"):
+            await blocks.build_blocks({"kind": "mem", "id": result["id"]})
+        assert await tmp.rows(parent_id=result["id"]) == before
+        # A build that dropped the vectors before failing would leave the rows
+        # above untouched, and the re-rank would fall back to Hamming order for
+        # every query that meets this record.
+        assert await tmp.vectors(parent_id=result["id"]) == vectors_before
+
         db = await database.get_db()
         await db.execute(
             "UPDATE memories SET content = ? WHERE id = ?", (MANY + "五文目です。", result["id"])

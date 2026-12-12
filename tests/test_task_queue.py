@@ -2,20 +2,9 @@
 
 import asyncio
 import json
-import os
-import tempfile
 
 import pytest
 import pytest_asyncio
-
-# Override DB path BEFORE importing server module
-_tmpdir = tempfile.mkdtemp()
-os.environ["CPERSONA_DB_PATH"] = os.path.join(_tmpdir, "test_cpersona.db")
-os.environ["CPERSONA_EMBEDDING_MODE"] = "none"
-os.environ["CPERSONA_TASK_QUEUE_ENABLED"] = "true"
-os.environ["CPERSONA_TASK_MAX_RETRIES"] = "3"
-os.environ["CPERSONA_TASK_RETRY_DELAY"] = "1"  # fast retry for tests
-os.environ["CPERSONA_LLM_PROXY_URL"] = "http://127.0.0.1:1/noop"  # will fail → triggers fallback
 
 from cpersona import admin_handlers # noqa: E402
 from cpersona import memory_handlers # noqa: E402
@@ -26,10 +15,16 @@ from cpersona.database import get_db  # noqa: E402
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def setup_db():
+async def setup_db(monkeypatch):
     """Initialize a fresh DB for each test."""
-    # Reset task queue (but keep DB connection alive across tests)
-    tasks._task_queue = None
+    # Through monkeypatch, so a queue a test installs is undone after it.
+    monkeypatch.setattr(tasks, "_task_queue", None)
+    # The queue settings these tests assume, on the copies the code reads
+    # (tasks and admin_handlers bind them by value at import); a short retry
+    # delay keeps a failing task from stalling a test.
+    monkeypatch.setattr(admin_handlers, "TASK_QUEUE_ENABLED", True)
+    monkeypatch.setattr(tasks, "TASK_MAX_RETRIES", 3)
+    monkeypatch.setattr(tasks, "TASK_RETRY_DELAY", 1)
     db = await get_db()
     # Clean tables
     await db.execute("DELETE FROM memories")
@@ -148,13 +143,12 @@ async def _wait_queue_drained(db, timeout: float = 15.0) -> bool:
 
 
 @pytest.mark.skip(
-    reason="Upstream-wide stale test (not a standalone-specific divergence). The queue-side "
-    "LLM-synthesis path was removed upstream prior to v2.4.10 — `do_update_profile` now takes a "
-    "pre-computed `profile` string, and `do_update_profile_or_queue` bypasses the queue entirely. "
-    "Standalone v2.4.19 carries the same wrapper byte-identical to upstream cloto-mcp-servers "
-    "v2.4.19; standalone differs only in formally marking these obsolete tests with @pytest.mark.skip "
-    "(upstream leaves them un-skipped). Restore (or rewrite for the bypass path) only if a future "
-    "release re-introduces queue-side synthesis from history."
+    reason="Stale test. Nothing in the server enqueues update_profile: "
+    "`do_update_profile_or_queue` calls `do_update_profile` directly. The queue's update_profile "
+    "handler passes the task payload to `do_update_profile` as the pre-computed `profile` string "
+    "and does not synthesise a profile from history, so a history list like this one raises "
+    "TypeError in sanitisation on every retry and is discarded; no profile row is written. "
+    "Restore (or rewrite) if queue-side synthesis is re-introduced."
 )
 @pytest.mark.asyncio
 async def test_queue_processes_update_profile():
@@ -179,14 +173,12 @@ async def test_queue_processes_update_profile():
 
 
 @pytest.mark.skip(
-    reason="Upstream-wide stale test (not a standalone-specific divergence). When `summary` is "
-    "pre-computed, `do_archive_episode_or_queue` bypasses the queue and calls `do_archive_episode` "
-    "directly; when omitted, the queue path enqueues but its handler no longer synthesises a summary "
-    "from history (synthesis was removed upstream prior to v2.4.10). This end-to-end assertion that "
-    "an empty-summary enqueue results in a stored episode therefore cannot pass against either "
-    "upstream cloto-mcp-servers v2.4.19 or standalone v2.4.19. Standalone differs only in formally "
-    "marking it skipped (upstream leaves it un-skipped). Restore (or rewrite) if a future release "
-    "re-introduces queue-side synthesis."
+    reason="Stale test. Nothing in the server enqueues archive_episode: when `summary` is "
+    "pre-computed, `do_archive_episode_or_queue` calls `do_archive_episode` directly, and when it "
+    "is omitted the call is refused with ok:false and nothing is queued. The queue's archive_episode "
+    "handler does not synthesise a summary from history, so a history-only payload like this one "
+    "fails with 'summary is required' on every retry and is discarded; no episode is stored. "
+    "Restore (or rewrite) if queue-side synthesis is re-introduced."
 )
 @pytest.mark.asyncio
 async def test_queue_processes_archive_episode():
@@ -211,12 +203,11 @@ async def test_queue_processes_archive_episode():
 
 
 @pytest.mark.skip(
-    reason="Upstream-wide stale test (not a standalone-specific divergence). Crash recovery itself "
-    "still works mechanically — the queue persists tasks to `pending_memory_tasks` and a fresh "
-    "worker dequeues them on restart — but this end-to-end assertion depends on the removed "
-    "queue-side synthesis path (see `test_queue_processes_update_profile`). Both upstream "
-    "cloto-mcp-servers v2.4.19 and standalone v2.4.19 share the same wrapper byte-identical; "
-    "standalone differs only in the @pytest.mark.skip annotation."
+    reason="Stale test. Recovery itself works: the task persists in `pending_memory_tasks` and a "
+    "new queue drains it on start. But the persisted task is a history-only update_profile, which "
+    "the handler cannot turn into a profile (see `test_queue_processes_update_profile`), so it is "
+    "discarded after its retries and the profile assertion cannot hold. Restore (or rewrite with a "
+    "pre-computed profile payload) if queue-side synthesis is re-introduced."
 )
 @pytest.mark.asyncio
 async def test_crash_recovery():
@@ -304,13 +295,10 @@ async def test_fifo_ordering():
 
 
 @pytest.mark.skip(
-    reason="Upstream-wide stale test (not a standalone-specific divergence). "
-    "`do_update_profile_or_queue(agent_id, profile='')` is a thin synchronous passthrough to "
-    "`do_update_profile` in both upstream cloto-mcp-servers v2.4.19 (server.py L2879) and standalone "
-    "v2.4.19 (server.py wrapper) — it never enqueues, so the {queued: True, task_id: …} response "
-    "shape this test asserts cannot occur. Standalone's only divergence is the @pytest.mark.skip "
-    "annotation; upstream leaves the test un-skipped. Restore only if queue-side profile synthesis "
-    "is re-introduced."
+    reason="Stale test. `do_update_profile_or_queue` never enqueues: it calls `do_update_profile` "
+    "directly and returns that result, so the {queued: True, task_id} response this test asserts "
+    "cannot occur. The history list it passes as the profile also raises TypeError in "
+    "sanitisation. Restore only if a queued profile path is re-introduced."
 )
 @pytest.mark.asyncio
 async def test_tool_update_profile_queues():
@@ -353,12 +341,10 @@ async def test_tool_archive_episode_without_summary_is_rejected_not_queued():
 
 
 @pytest.mark.skip(
-    reason="Upstream-wide stale test (not a standalone-specific divergence). "
-    "`do_update_profile_or_queue` is unconditionally synchronous in both upstream cloto-mcp-servers "
-    "v2.4.19 and standalone v2.4.19 (the queue-vs-sync branch was collapsed along with the LLM "
-    "synthesis path), so the queue-disabled-vs-enabled distinction this test was designed for no "
-    "longer exists in either codebase. Standalone differs only in the @pytest.mark.skip annotation. "
-    "Revisit only if a future release re-introduces the conditional queue path."
+    reason="Stale test. `do_update_profile_or_queue` calls `do_update_profile` synchronously "
+    "whether or not a task queue exists, so there is no queue-enabled versus queue-disabled "
+    "behaviour left to compare. As written, the history list it passes as the profile also raises "
+    "TypeError in sanitisation. Revisit only if a conditional queue path is re-introduced."
 )
 @pytest.mark.asyncio
 async def test_tool_sync_when_queue_disabled():

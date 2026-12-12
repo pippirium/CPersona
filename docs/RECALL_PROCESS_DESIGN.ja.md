@@ -1,4 +1,4 @@
-<!-- i18n-source: docs/RECALL_PROCESS_DESIGN.md@blob:3d36ee41e87783ece54e989a769544cfdd241efc -->
+<!-- i18n-source: docs/RECALL_PROCESS_DESIGN.md@blob:8be352a8074e22ba5cbca3f63af62ced70f54587 -->
 
 # 想起のプロセス v0 — 設計 { #the-recall-process-v0-design }
 
@@ -34,22 +34,28 @@ v0 はサーバーに保存しません。保存したい呼び出し側 (ベン
 記録には保存された本文は入りません。参照・順位・スコア・理由だけです。記録が手元の外へ出る時に何を含めてよいかは、
 別に決めます。
 
-### 1.2 形式 (`trace_version` 1) { #12-shape-trace_version-1 }
+すべてのエージェントへの権限を持たない呼び出し側 (`*` を持たない ACL のクライアントと、per-subject のすべてのクライアント) には、
+ストア全体で数えた値を返しません。全文索引、Block の変更記録、Block の索引ファイルはすべてのエージェントで共有しているので、
+そこから出る値は別のエージェントが書くと動くからです。何を省くかは下の `arms`・`keyword_ranking`・`block_source` の行に書きます。
+すべてのエージェントを読める呼び出し側は記録をすべて受け取ります。ACL の無いサーバーでは、どの呼び出し側も記録をすべて受け取ります。
+
+### 1.2 形式 (`trace_version` 2) { #12-shape-trace_version-2 }
 
 | 欄 | 中身 |
 | --- | --- |
-| `trace_version` | `1`。既存の欄の意味が変わる時だけ上げる。欄を足すだけなら上げない |
+| `trace_version` | `2`。既存の欄の意味が変わる時だけ上げる。欄を足すだけなら上げない。2 で、数を有効数字 4 桁にし、信号ごとの閾値を `gate.thresholds` に移し、組み込みの組では `providers.slots` を省いた |
 | `policy` | `{scoring, process}`: その呼び出しが動いたスコアリングのバージョンと想起のプロセスの方針 (手がかり無しは `single-pass-v0`、有りは `cued-v0.3`。§2.11 より前は `cued-v0.2`、§2.10 より前は `cued-v0.1`、§2.8 より前は `cued-v0`) |
 | `server_version` | 答えたサーバーのバージョン |
+| `providers` | 呼び出しが使った provider の組の `digest`。組み込みの組でない時だけ、その `slots` (スロットごとの provider・役割・契約・方針) も載る |
 | `scope` | 解決後の `agent_id`・`project_id`・`channel`・`source_id` |
 | `request` | `limit`、想起の深さ、`deep`、融合方式、confidence の並べ方、事前分布の設定、エピソードペナルティが有効か、渡された `time_cue` |
 | `config` | 埋め込みの方式とモデル、走査窓・reach・far リストの上限、融合ゲートと autocut が有効か |
-| `arms` | 検索器ごと (近いベクトル・遠いベクトル・エピソードの全文検索・記憶のキーワード・ブロック・手がかりの検索器) の `{ref, rank, raw}`、深さまで |
-| `keyword_ranking` | 記憶のキーワード検索器が順位だけを求められた時 (rrf と cascade の融合) にある。呼び出しごとに、問いの語のうち bm25 の idf が下限に張り付いて順位付けから外した数 (`phrases` 中の `left_out`)、外しても点数が動きうる幅の上限 `bound`、残りの語で並べたか (`rare`) 全体の式で並べたか (`whole`)。`rare` の時も記録と順序は全体の式と同じで、検索器の `raw` は残りの語の点数 (全体の式より上限未満だけ低い) |
-| `block_source` | Block のアームが走った時にある。調べた行をどこから読んだか。`file` (Block の索引ファイル、[約束 §3.4](BLOCK_CANDIDATES_CONTRACT.md#34-how-the-file-stays-exact)) なら `changed_records` と `live_rows` (作った後に変わった記録と、その横で SQLite から読んだ行の数)。`sqlite` なら、ファイルを読まなかった理由 `reason`: `off`、`no_file`、`unusable`、`width`、`no_log`、`logging_off`、`generation`、`newer_than_snapshot`、`pruned`、`schema_changed`、`live_bound`、`unholdable_value`、`error`。答えはどちらでも同じ |
+| `arms` | 検索器ごと (近いベクトル・遠いベクトル・エピソードの全文検索・記憶のキーワード・ブロック・手がかりの検索器) の `{ref, rank, raw}`、深さまで。全文検索の検索器 (エピソードの全文検索と記憶のキーワード) は、すべてのエージェントを読めない呼び出し側には `raw` を省く。その bm25 は、各語を持つ行がストア全体に何行あるかで重みが決まるため |
+| `keyword_ranking` | 記憶のキーワード検索器が順位だけを求められた時 (rrf と cascade の融合) にある。呼び出しごとに、問いの語のうち bm25 の idf が下限に張り付いて順位付けから外した数 (`phrases` 中の `left_out`)、外しても点数が動きうる幅の上限 `bound`、残りの語で並べたか (`rare`) 全体の式で並べたか (`whole`)。`rare` の時も記録と順序は全体の式と同じで、検索器の `raw` は残りの語の点数 (全体の式より上限未満だけ低い)。語をストア全体で数えるので、すべてのエージェントを読めない呼び出し側には省く |
+| `block_source` | Block のアームが走った時にある。調べた行をどこから読んだか。`file` (Block の索引ファイル、[約束 §3.4](BLOCK_CANDIDATES_CONTRACT.md#34-how-the-file-stays-exact)) なら `changed_records` と `live_rows` (作った後に変わった記録と、その横で SQLite から読んだ行の数)。`sqlite` なら、ファイルを読まなかった理由 `reason`: `off`、`no_file`、`unusable`、`width`、`no_log`、`logging_off`、`generation`、`newer_than_snapshot`、`pruned`、`schema_changed`、`live_bound`、`unholdable_value`、`error`。答えはどちらでも同じ。すべてのエージェントを読めない呼び出し側には `block_source` ごと省く。どちらから読んだかと横の数は Block の変更記録と索引ファイルで決まり、どちらもすべてのエージェントの書き込みで動くため (作った後に変わった記録の、横で読む行が上限を超えると `live_bound` で SQLite から読み、ファイルを作り直すと数え直しになる) |
 | `fusion` | 候補ごとの融合スコアと、各検索器の寄与 |
 | `scoring` | 効いた場合の、行ごとのエピソードペナルティの係数と事前分布の重み |
-| `gate` | 信号、較正済みの閾値か heuristic の下限とどちらが効いたか (`origin`)、プールの大きさ、候補ごとの判定 (通ったか、理由付きで落ちたか: `below_gate`・`profile_small_pool`・`unscored_volume`)、`gate_fallback` が起きたか |
+| `gate` | 信号、較正済みの閾値か heuristic の下限とどちらが効いたか (`origin`)、プールの大きさ、候補ごとの判定 (通ったか、理由付きで落ちたか: `below_gate`・`profile_small_pool`・`unscored_volume`)、`gate_fallback` が起きたか。`thresholds` に信号ごとの閾値を 1 回だけ持つ。判定が自分の `threshold` を持つのは、それと違う時だけ (検索器 1 つだけが順位を付けた行では rrf の閾値に上限がかかる)。判定の閾値は `decision.threshold`、無ければ `thresholds[decision.signal]` |
 | `autocut` | 起きたか、どこで切ったか、何を落としたか |
 | `order` | 件数で切る前の最終の並びと、件数で落ちた ref |
 | `reservation` | 確保された別枠 (ブロック到達・時期の手がかり) で入った行 |
@@ -57,6 +63,8 @@ v0 はサーバーに保存しません。保存したい呼び出し側 (ベン
 | `suspected` | 実行中にループが疑った失敗と、その段、取った手 |
 | `coverage` | 問いのどの部分を返した記録が含むか: 部分 (位置と種類)、各部分を含む ref、どの記録も含まない部分 (§1.5) |
 | `timing_ms` | 段ごとの時間 |
+
+trace の数はすべて有効数字 4 桁で持つ。比較で決まる判定 (`passed`) と並び (`rank`・`order`) はそのまま記録するので、丸めても trace の読み方は変わらない。呼び出し側のトークンになるだけの桁を省いている。12,000 行のストアで記録した trace 200 件に当てると、返す時の大きさの平均は約 10.2 KB から約 7.7 KB になる。
 
 ### 1.3 疑いの失敗コードと確定の失敗コード { #13-suspected-and-confirmed-failure-codes }
 
@@ -68,6 +76,14 @@ v0 はサーバーに保存しません。保存したい呼び出し側 (ベン
   `CANDIDATE_MISS`、ゲートか autocut が除いたなら `FILTER_DROP`、通ったが件数の切れ目より下なら (または block の検索器が届いたが、
   その検索器のために取っておいた別枠より下なら) `RANKING_MISS`、返ったが使われなかったなら証拠や読み手のコード。
   道具は `benchmarks/recall_trace_confirm.py` です。
+- 4 つのコードは呼び出し側だけが持つ材料を要るので、道具はそれを渡された時だけ付けます。`CAPTURE_MISS` には答えの記録の
+  保存された本文が要ります。記録が無いか、答えが書き込みで残らなかった場合です。`REPRESENTATION_MISS` には、さらに各記録の
+  検索できる部分がどこで終わるかが要ります。どの検索器も記録に届かず、答えが現れる位置がどれもその先にある場合です。
+  `SYSTEM_DEGRADED` には、recall が縮退して動いたかどうかの呼び出し側の記録が要ります。応答の知らせはエピソードに 1 回しか
+  出ないので、呼び出しごとの記録にならないからです。`EVIDENCE_NOISE` には、返った記録ごとに見せた本文が要ります。答えの記録が
+  返ったのに、その本文が何も見えていない場合です。見えてはいたが答えを含む部分が無い場合は `RECONSTRUCTION_LOSS` です。
+  `RECONSTRUCTION_UNSUPPORTED` は付けません。再構成は保存された本文を引用するだけだからです。`STALE_CONFLICT` は内容の判断が
+  要るので付けません。
 
 2 つを分けておくと、ループ自身の判断を測れます。疑ったことが、確定したこととどれだけ一致したか。確定した失敗の
 履歴が、サーバーの挙動を自動で変えることはありません。方針の変更は新しい方針のバージョンを伴う、見直された変更です。
@@ -129,7 +145,7 @@ time_cue = {
 }
 ```
 
-引数の名前が `time_cue` なのは、`reconstruct` が連想記憶の層の実体を指して「cues」を既に使っているからです。
+引数の名前が `time_cue` なのは、`reconstruct` が連想記憶の層のエンティティを指して「cues」を既に使っているからです。
 確かさは数値ではなく 3 値の語です。0 から 1 の数値は別名の重みになり、2 つのエージェントが同じように較正することは
 ありません。
 

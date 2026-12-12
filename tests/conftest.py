@@ -17,26 +17,90 @@ flags, so it rarely ran at all).
    layer entirely, so it cannot catch a silently-embeddings-off regression; this fixture
    closes that gap. See ``test_embedding_path.py``.
 """
+import atexit
 import hashlib
 import logging
 import os
+import shutil
 import tempfile
 
-# Pin a hermetic environment before cpersona is imported anywhere in the suite. conftest
-# is imported by pytest ahead of every test module, so these values win the import-order
-# race that individual test files would otherwise each have to handle by hand.
-#
-# Assigned, never setdefault: a value inherited from the shell must not survive. With
-# CPERSONA_DB_PATH exported at a real store (as the operations docs' shell commands
-# encourage), setdefault bound config.DB_PATH to it and the fixtures' unscoped
-# DELETE FROM memories wiped every agent's memories there; an exported
-# CPERSONA_EMBEDDING_MODE=http likewise sent test content to a live endpoint.
-os.environ["CPERSONA_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "conftest.db")
-os.environ["CPERSONA_EMBEDDING_MODE"] = "none"
-# Same hermeticity rule for the 2.5.1 operating-context sidecar: a developer's real
-# ~/.cpersona/operating-context.toml must not leak warnings/instructions into the
-# suite. Tests that exercise the feature opt back in per-test via monkeypatch.
-os.environ["CPERSONA_OPERATING_CONTEXT"] = "off"
+# Every scratch file and directory the suite makes through `tempfile` lands under one
+# directory per process, removed when the process exits. Nearly a hundred places in
+# the suite call tempfile.mkdtemp() and never remove what they made, and each run left
+# its databases behind: on one developer machine the runs of a few days left about
+# 520,000 directories, 71 GB, and filled the disk. Moving the root fixes every such
+# place, and every later one, without editing them. A process killed from outside
+# (SIGKILL, or os._exit as pytest-timeout's thread method does) skips atexit and
+# leaves its root, as it left the same files before. TMPDIR carries the root to the
+# child processes tests start. pytest's own tmp_path directories keep their usual home
+# (pytest-of-<user>, the last three runs kept for inspection): PYTEST_DEBUG_TEMPROOT is
+# pinned to the original root before it moves, unless the caller already set it.
+# conftest.py runs a second time in the same process when a test module imports a
+# helper from it (`from tests.conftest import ...`): pytest loaded it as `conftest`,
+# and the import loads it again as `tests.conftest`. The second run must not move
+# the scratch root or re-pin the database path under the tests already collected,
+# so the pins below run once per process. A child process the suite starts has
+# another pid and pins its own.
+_PINNED_IN = "CPERSONA_TESTS_PINNED_IN"
+if os.environ.get(_PINNED_IN) != str(os.getpid()):
+    _ORIGINAL_TEMP_ROOT = tempfile.gettempdir()
+    _SCRATCH_ROOT = tempfile.mkdtemp(prefix="cpersona-tests-")
+    os.environ.setdefault("PYTEST_DEBUG_TEMPROOT", _ORIGINAL_TEMP_ROOT)
+    os.environ["TMPDIR"] = _SCRATCH_ROOT
+    tempfile.tempdir = _SCRATCH_ROOT
+    atexit.register(shutil.rmtree, _SCRATCH_ROOT, ignore_errors=True)
+
+    # Pin a hermetic environment before cpersona is imported anywhere in the suite. conftest
+    # is imported by pytest ahead of every test module, so these values win the import-order
+    # race that individual test files would otherwise each have to handle by hand.
+    #
+    # Assigned, never setdefault: a value inherited from the shell must not survive. With
+    # CPERSONA_DB_PATH exported at a real store (as the operations docs' shell commands
+    # encourage), setdefault bound config.DB_PATH to it and the fixtures' unscoped
+    # DELETE FROM memories wiped every agent's memories there; an exported
+    # CPERSONA_EMBEDDING_MODE=http likewise sent test content to a live endpoint.
+    os.environ["CPERSONA_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "conftest.db")
+    os.environ["CPERSONA_EMBEDDING_MODE"] = "none"
+    # Same hermeticity rule for the 2.5.1 operating-context sidecar: a developer's real
+    # ~/.cpersona/operating-context.toml must not leak warnings/instructions into the
+    # suite. Tests that exercise the feature opt back in per-test via monkeypatch.
+    os.environ["CPERSONA_OPERATING_CONTEXT"] = "off"
+    # A server the suite starts notes its database for the dashboard; that note goes to a
+    # scratch file, never into a developer's ~/.cpersona/stores.json.
+    os.environ["CPERSONA_DASHBOARD_STORES_PATH"] = os.path.join(tempfile.mkdtemp(), "stores.json")
+    # The local services' records hold the tokens that reach the services a developer's
+    # clients use, and the permissions check names (and can narrow) every record there.
+    # The suite reads and writes a scratch directory instead of ~/.cpersona/services.
+    os.environ["CPERSONA_SERVICE_DIR"] = tempfile.mkdtemp()
+    # server.main() schedules the update check, which fetches the package index from
+    # pypi.org, and five tests that start the server reached it. The suite does not
+    # depend on the network, and whether that background fetch finished before a test
+    # ended decided whether the test left a verdict behind. The update check's own
+    # tests turn it on per test and answer from a stub transport.
+    os.environ["CPERSONA_UPDATE_CHECK"] = "false"
+    # The database these tests share holds records and has no note beside it saying
+    # it is new, so unset it is a store from before the default tool list: the first
+    # recall of every test would carry the notice such a store is given. The tests
+    # of the tool list set it per test.
+    os.environ["CPERSONA_TOOL_SURFACE"] = "full"
+    # git and httpx read the developer's shell too. An inherited GIT_DIR (set
+    # inside a git hook, for one) overrides `git -C <dir>`, so the temporary
+    # repositories tests build committed into the repository it named while the
+    # tests stayed green; global and system git config (hooks paths, templates,
+    # signing) reached those commits as well. A proxy in the environment, or the
+    # macOS system proxy httpx falls back to when the environment names none,
+    # sent requests meant for the suite's loopback stubs through the proxy.
+    for _name in [n for n in os.environ if n.startswith("GIT_")]:
+        del os.environ[_name]
+    _GIT_CONFIG = os.path.join(_SCRATCH_ROOT, "gitconfig")
+    open(_GIT_CONFIG, "w").close()
+    os.environ["GIT_CONFIG_GLOBAL"] = _GIT_CONFIG
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    for _name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        os.environ.pop(_name, None)
+    # A non-empty NO_PROXY also stops urllib from consulting the system proxy.
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+    os.environ[_PINNED_IN] = str(os.getpid())
 
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
@@ -287,6 +351,133 @@ def _no_files_left_beside_the_shared_database():
             pass
 
 
+# The fixtures below query the shared write connection after a test. A call on a
+# connection whose worker thread has ended, or is still running a call for an event
+# loop that has closed and will end when it tries to answer, is never answered. Their
+# calls are bounded: past the limit the connection is dropped and the test whose
+# teardown met it is errored, rather than the run hanging until pytest-timeout and the
+# next test inheriting the connection. CPERSONA_TEST_CLEANUP_SECONDS shortens the
+# limit for the suite's own tests of this.
+_CLEANUP_SECONDS = float(os.environ.get("CPERSONA_TEST_CLEANUP_SECONDS", "10"))
+
+
+def _forget_shared_connections() -> None:
+    """Drop every cached connection without awaiting it (none of them can answer)."""
+    from cpersona import database
+
+    for attr in ("_db", "_read_db", "_read_db_owner", "_bg_read_db", "_bg_read_db_owner",
+                 "_side_read_db", "_side_read_db_owner"):
+        setattr(database, attr, None)
+
+
+def _close_shared_connections() -> None:
+    """close_db(), then each connection it left, then a collection.
+
+    close_db() closes the readers and the writer, drops rather than waits on a
+    connection whose worker has ended (bug-923), and replaces the locks of a loop that
+    has closed. Every connection still cached after it is then closed here directly, so
+    a defect in close_db() cannot leave a connection's non-daemon worker running and
+    hang the interpreter's exit (bug-124). A connection whose worker has ended is
+    dropped instead, and each close is bounded for a worker that is ending but has not
+    ended. Last, a collection: a dropped connection that had a write transaction open
+    holds SQLite's write lock until its object is freed, and until then the next test's
+    writer waits out busy_timeout and fails with "database is locked". On Python 3.12
+    the dropped connection was freed only by a collection; on 3.13 it was freed without.
+    """
+    import asyncio
+    import gc
+
+    from cpersona import database
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            asyncio.run(asyncio.wait_for(database.close_db(), _CLEANUP_SECONDS))
+        except Exception:
+            pass
+        for attr in ("_read_db", "_bg_read_db", "_side_read_db", "_db"):
+            conn = getattr(database, attr)
+            if conn is None or (attr != "_db" and conn is database._db):
+                continue
+            if database._serving(conn):
+                try:
+                    asyncio.run(asyncio.wait_for(conn.close(), _CLEANUP_SECONDS))
+                except Exception:
+                    pass
+    # A loop is running in this thread when the branch above did not run: nothing can be
+    # awaited from here, so the connections are only dropped.
+    _forget_shared_connections()
+    gc.collect()
+
+
+def _on_shared_connection(coro):
+    """Run ``coro`` against the shared connection, bounded; past the limit, drop it and error the test."""
+    import asyncio
+    import gc
+
+    try:
+        return asyncio.run(asyncio.wait_for(coro, _CLEANUP_SECONDS))
+    except TimeoutError:
+        _forget_shared_connections()
+        gc.collect()
+        pytest.fail(
+            f"the shared write connection did not answer within {_CLEANUP_SECONDS:g}s in this "
+            "test's teardown (its worker was still running a call for an event loop that had "
+            "closed); it was dropped so the next test opens a new one",
+            pytrace=False,
+        )
+
+
+@pytest.fixture(autouse=True)
+def _no_queued_tasks_left_in_the_shared_database():
+    """Delete the background-queue rows a test left in the shared database.
+
+    ``MemoryTaskQueue.enqueue`` persists a row in ``pending_memory_tasks`` and
+    only a started queue drains it. A store with block construction on queues
+    its block build, and several tests enqueue directly, so a test that never
+    starts the queue leaves its rows behind, in the one database this file pins
+    for the whole process, and many did. The next test to start a queue drained
+    them.
+
+    ``server.main()`` starts one. A test driving startup ran a row another test
+    left (an ``update_profile`` that fails and retries) while startup made its
+    own write, and the two contended for ``database._write_lock``. That lock is
+    a module-level ``asyncio.Lock``, which binds to the event loop of the first
+    acquire that has to wait, and every test runs on a loop of its own. The
+    first parametrized case of the startup test bound it to its loop; the second
+    raised "bound to a different event loop". Green alone and green in the full
+    suite, red only behind the test that left the row.
+
+    Removed rather than reported, like the files above: the rows are mostly a
+    side effect of the handler paths these tests exercise, so there is no
+    culprit to name. Skipped when the test never opened the shared connection,
+    and when a transaction is still open on it, because committing the delete
+    would also commit whatever that transaction holds.
+    """
+    yield
+    from cpersona import database
+
+    db = database._db
+    if db is None or not database._serving(db):  # never opened, or its worker ended
+        return
+
+    async def _clear() -> None:
+        # in_transaction reads the connection on this thread, not through its worker.
+        # While the worker is inside a statement that calls back into Python, that read
+        # can wait on the connection holding the GIL the callback needs, and neither
+        # moves (seen with SQLite 3.54). One round trip first: once the worker has
+        # answered it, it is idle.
+        await db.execute_fetchall("SELECT 1")
+        if db.in_transaction:
+            return
+        if await db.execute_fetchall("SELECT 1 FROM pending_memory_tasks LIMIT 1"):
+            await db.execute("DELETE FROM pending_memory_tasks")
+            await db.commit()
+
+    _on_shared_connection(_clear())
+
+
 @pytest.fixture(autouse=True)
 def _no_leaked_mgp_log_filter():
     """Fail the test that leaves an MGP validation filter on a live log handler.
@@ -361,15 +552,15 @@ def _no_leaked_schema_drift(request):
     An object that could not be repaired is reported once and then muted, so
     exactly one test fails for it.
     """
-    import asyncio
-
     yield
     from cpersona import checks, database
 
     db = database._db
-    if db is None:  # the test never opened the shared connection
+    # Never opened, or its worker ended (the shared-state guard names that test):
+    # a call on a connection with no worker waits forever.
+    if db is None or not database._serving(db):
         return
-    issues = asyncio.run(checks.check_schema_objects(db, "", fix=True))
+    issues = _on_shared_connection(checks.check_schema_objects(db, "", fix=True))
     if not issues:
         return
     unreported = [i for i in issues if i["object"] not in _UNREPAIRED_SCHEMA_DRIFT]
@@ -400,24 +591,297 @@ def _close_singleton_db():
     instead of exiting, which would wedge CI past its job timeout. Closing the singleton
     stops the worker thread so the process exits cleanly.
     """
-    import asyncio
-
     yield
+    _close_shared_connections()
+
+
+
+# ---------------------------------------------------------------------------
+# State a test must leave as it found it.
+#
+# Two kinds of shared state, handled two ways.
+#
+# Process caches the server itself changes as it works (the embedding health
+# state, no-persist pauses, calibration values, the update check's verdict and the
+# notices it has given) are reset before and after every
+# test, like the scope-stats cache above: any test that recalls moves the health
+# state, and asking a hundred tests to put it back would test nothing. Run in
+# another order, a pause one test left made a later store answer "skipped". Each
+# module's own reset is called rather than its containers cleared here, so a
+# value a module adds is reset without this file having to learn its name.
+#
+# Everything else a test has no business leaving changed: the environment, the
+# config module, the database path and flags, the task queue, the ACL
+# configuration, the embedding client, the update check's transport. The fixtures above clean
+# up after tests without saying who left what, which is how an order dependence
+# stays hidden; this guard compares that state before and after every test and
+# names the test that changed it and did not put it back. It then puts the state
+# back, as CPython's own test runner does for a test that altered its
+# environment, so the tests after it run against what they would have found and
+# the one failure is not repeated down the run under other names. monkeypatch
+# has already undone its changes when the comparison runs (it is a test's own
+# fixture, torn down before the autouse ones). State the fixtures above restore
+# (config.DB_PATH) is left to them.
+#
+# A test that leaves the shared write connection without its worker thread (its
+# event loop closed while a call was in flight) is named the same way, and the
+# dead connection is dropped: every later test would otherwise fail on it with
+# "write connection stopped answering", far from the test that broke it. When the
+# database path is put back, the connections opened on the other path are closed
+# too, so the next test's writer and readers are on the same file.
+#
+# A test module that changes the environment while it is imported is named too:
+# collection imports every module before any test runs, so such a write reaches
+# every test, and a later importlib.reload(config) turns it into config values.
+#
+# CPERSONA_TEST_LEAKS: "fail" (default) errors the test at teardown (and stops
+# the run after collection for an import-time write), "warn" lists them at the
+# end of the run, "off" skips the comparison. "fail" and "warn" both put the
+# state back.
+# ---------------------------------------------------------------------------
+
+_LEAKS: list[tuple[str, list[str]]] = []
+_MISSING = object()  # a key a snapshot does not have, which None cannot stand for
+
+
+class _Same:
+    """A snapshot entry compared by identity, holding the object so its id cannot be reused."""
+
+    __slots__ = ("obj",)
+
+    def __init__(self, obj):
+        self.obj = obj
+
+    def __eq__(self, other):
+        return isinstance(other, _Same) and other.obj is self.obj
+
+    def __repr__(self):
+        return f"_Same({self.obj!r})"
+
+
+def _watched_attributes() -> dict:
+    """name -> (module, attribute, compared by identity) for each module value a test must put back."""
+    from cpersona import acl, block_index, database, tasks, update_check, vector
+
+    return {
+        "database.DB_PATH": (database, "DB_PATH", False),
+        "database.FTS_ENABLED": (database, "FTS_ENABLED", False),
+        "database.SKIP_BOOT_MIGRATIONS": (database, "SKIP_BOOT_MIGRATIONS", False),
+        "tasks._task_queue": (tasks, "_task_queue", True),
+        "update_check._verdict": (update_check, "_verdict", False),
+        "update_check._checked_at": (update_check, "_checked_at", False),
+        "update_check._transport": (update_check, "_transport", True),
+        "acl._active_config": (acl, "_active_config", True),
+        "acl._active_ledger": (acl, "_active_ledger", True),
+        "vector._embedding_client": (vector, "_embedding_client", True),
+        "block_index._declined_until": (block_index, "_declined_until", False),
+    }
+
+
+def _snapshot_shared_state() -> tuple[dict, dict]:
+    """(what to compare, what to put back) for the state a test must leave as it found it."""
+    import copy
+
+    from cpersona import config
+
+    def copied(value):
+        try:
+            return copy.deepcopy(value), True
+        except Exception:
+            return value, False
+
+    environ = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+    view: dict = {"os.environ": dict(environ), "config": {}}
+    originals: dict = {"os.environ": environ, "config": {}}
+    for key in (k for k in dir(config) if k.isupper() and k != "DB_PATH"):
+        value, ok = copied(getattr(config, key))
+        view["config"][key] = value if ok else repr(value)
+        originals["config"][key] = value
+    for name, (module, attribute, by_identity) in _watched_attributes().items():
+        current = getattr(module, attribute)
+        if by_identity:
+            view[name] = _Same(current)
+            originals[name] = current
+        else:
+            value, ok = copied(current)
+            view[name] = value if ok else repr(value)
+            originals[name] = value
+    return view, originals
+
+
+def _what_changed(before: dict, after: dict) -> list[str]:
+    changed = []
+    for name, value in before.items():
+        if after[name] == value:
+            continue
+        if isinstance(value, dict) and isinstance(after[name], dict):
+            keys = sorted(
+                k for k in set(value) | set(after[name]) if value.get(k, _MISSING) != after[name].get(k, _MISSING)
+            )
+            changed.append(f"{name}: {', '.join(keys)}")
+        else:
+            changed.append(name)
+    return changed
+
+
+def _put_back(originals: dict, before: dict, after: dict) -> bool:
+    """Restore every entry that differs between the two snapshots.
+
+    Returns whether the database path was put back: the connections a test opened on
+    the path it set are still cached, and the caller closes them so that the writer
+    and the readers the next test opens both follow the restored path.
+    """
+    from cpersona import config
+
+    watched = _watched_attributes()
+    for name, value in before.items():
+        if after[name] == value:
+            continue
+        if name == "os.environ":
+            saved = originals["os.environ"]
+            for key in set(saved) | set(after["os.environ"]):
+                if key not in saved:
+                    os.environ.pop(key, None)
+                elif os.environ.get(key) != saved[key]:
+                    os.environ[key] = saved[key]
+        elif name == "config":
+            saved = originals["config"]
+            for key in set(value) | set(after["config"]):
+                if value.get(key, _MISSING) == after["config"].get(key, _MISSING):
+                    continue
+                if key in saved:
+                    setattr(config, key, saved[key])
+                elif hasattr(config, key):
+                    delattr(config, key)
+        else:
+            module, attribute, _ = watched[name]
+            setattr(module, attribute, originals[name])
+    return before["database.DB_PATH"] != after["database.DB_PATH"]
+
+
+def _write_connection_is_dead() -> bool:
     from cpersona import database
 
-    for attr in ("_read_db", "_bg_read_db", "_side_read_db"):
-        rdb = getattr(database, attr)
-        if rdb is not None and rdb is not database._db:
-            try:
-                asyncio.run(rdb.close())
-            except Exception:
-                pass
-        setattr(database, attr, None)
+    return database._db is not None and not database._serving(database._db)
 
-    db = database._db
-    if db is not None:
-        try:
-            asyncio.run(db.close())
-        except Exception:
-            pass
-        database._db = None
+
+def _reset_server_caches() -> None:
+    """Put the caches the server changes as it works back to a fresh process's."""
+    from cpersona import health, session, tool_surface, update_check, vector
+
+    health._reset()
+    session.reset_pauses_for_tests()
+    vector.reset_calibration_for_tests()
+    update_check._reset()
+    tool_surface._reset()
+
+
+@pytest.fixture(autouse=True)
+def _no_shared_state_left_behind(request):
+    mode = os.environ.get("CPERSONA_TEST_LEAKS", "fail").strip() or "fail"
+    if mode not in ("fail", "warn", "off"):
+        raise pytest.UsageError(f"CPERSONA_TEST_LEAKS={mode!r}: use 'fail', 'warn' or 'off'")
+    _reset_server_caches()
+    if mode == "off":
+        yield
+        _reset_server_caches()
+        return
+    before, originals = _snapshot_shared_state()
+    yield
+    after, _ = _snapshot_shared_state()
+    changed = _what_changed(before, after)
+    moved_database = bool(changed) and _put_back(originals, before, after)
+    dead_writer = _write_connection_is_dead()
+    if dead_writer or moved_database:
+        _close_shared_connections()
+    _reset_server_caches()
+    problems = list(changed)
+    if dead_writer:
+        problems.append("database._db: the write connection's worker thread ended")
+    if not problems:
+        return
+    if mode == "warn":
+        _LEAKS.append((request.node.nodeid, problems))
+        return
+    messages = []
+    if changed:
+        messages.append(
+            "this test changed shared state and did not put it back (use monkeypatch, or "
+            "restore it in the test; it has been restored for the tests after it): " + "; ".join(changed)
+        )
+    if dead_writer:
+        messages.append(
+            "this test left the shared write connection without its worker thread (its event "
+            "loop closed while a call was in flight); the connection was dropped so the next "
+            "test opens a new one"
+        )
+    pytest.fail(" / ".join(messages), pytrace=False)
+
+
+_ENV_BEFORE_IMPORT: dict[str, dict] = {}
+_ENV_WRITTEN_AT_IMPORT: list[tuple[str, list[str]]] = []
+
+
+def pytest_collectstart(collector):
+    if isinstance(collector, pytest.Module):
+        _ENV_BEFORE_IMPORT[collector.nodeid] = dict(os.environ)
+
+
+def pytest_collectreport(report):
+    before = _ENV_BEFORE_IMPORT.pop(report.nodeid, None)
+    if before is None:
+        return
+    now = dict(os.environ)
+    keys = sorted(k for k in set(before) | set(now) if before.get(k) != now.get(k))
+    if keys:
+        _ENV_WRITTEN_AT_IMPORT.append((report.nodeid, keys))
+
+
+def pytest_collection_finish(session):
+    mode = os.environ.get("CPERSONA_TEST_LEAKS", "fail").strip() or "fail"
+    if mode != "fail" or not _ENV_WRITTEN_AT_IMPORT:
+        return
+    names = "; ".join(f"{nodeid}: {', '.join(keys)}" for nodeid, keys in _ENV_WRITTEN_AT_IMPORT)
+    raise pytest.UsageError(
+        "these test modules change the environment when they are imported, which every "
+        f"test then inherits (set it in a fixture with monkeypatch instead): {names}"
+    )
+
+
+def pytest_terminal_summary(terminalreporter):
+    if _ENV_WRITTEN_AT_IMPORT:
+        terminalreporter.section("environment written at import")
+        for nodeid, keys in _ENV_WRITTEN_AT_IMPORT:
+            terminalreporter.write_line(f"{nodeid}: {', '.join(keys)}")
+    if not _LEAKS:
+        return
+    terminalreporter.section("shared state left behind")
+    for nodeid, changed in _LEAKS:
+        terminalreporter.write_line(f"{nodeid}: {'; '.join(changed)}")
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Run the suite in another order when CPERSONA_TEST_ORDER asks for one.
+
+    The suite normally runs in one order only, file by file and top to bottom,
+    so a test that passes only because an earlier one left the state it needs,
+    or that breaks a later one, stays hidden until something changes the
+    order. ``reverse`` runs every test in the opposite order, inside files as
+    well as between them. ``shuffle:<seed>`` runs them in a random order that
+    the seed reproduces. Unset or empty keeps the usual order.
+
+    trylast: another plugin that reorders the items (by fixture scope or by
+    marker) runs first, so the order asked for here is the one that runs.
+    """
+    import random
+
+    order = os.environ.get("CPERSONA_TEST_ORDER", "").strip()
+    if not order:
+        return
+    if order == "reverse":
+        items.reverse()
+    elif order.startswith("shuffle:") and order != "shuffle:":
+        random.Random(order.split(":", 1)[1]).shuffle(items)
+    else:
+        raise pytest.UsageError(f"CPERSONA_TEST_ORDER={order!r}: use 'reverse' or 'shuffle:<seed>'")

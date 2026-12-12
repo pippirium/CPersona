@@ -39,6 +39,25 @@ uv sync --frozen
 No embedding server is needed to develop or to run the suite: the tests are
 hermetic and bounded, and the embedding path is exercised through fakes.
 
+The suite runs in one process, so a test must leave shared state as it found
+it. `tests/conftest.py` errors a test that changes the environment, the
+`config` module, the database path or its flags, the task queue, the ACL
+configuration, the embedding client or the update check's test transport and
+does not put it back (use `monkeypatch`), then puts it back so the tests after
+it are not affected. Caches the server changes as it works (embedding health,
+no-persist pauses, calibration, the update check's verdict and notices) are
+reset before and after every test instead. It also errors a test that leaves
+the shared write connection without its worker thread, and stops the run when a
+test module writes the environment while it is imported. To check that your
+tests do not depend on the order they run in, run the suite backwards or
+shuffled; CI runs it backwards on every pull request, and backwards and in
+three shuffled orders weekly:
+
+```bash
+CPERSONA_TEST_ORDER=reverse uv run --frozen pytest
+CPERSONA_TEST_ORDER=shuffle:42 uv run --frozen pytest   # any seed; the same seed gives the same order
+```
+
 ## The gates
 
 Run these three before opening a PR. CI runs the same checks, so a green local
@@ -70,6 +89,17 @@ pattern that reproduces it, and what closed it. Two rules:
 When you fix a registered bug, update its entry (`status`, `fix_note`, and the
 `pattern`/`expected` fields if the reproduction moved) as part of the same
 change, then make `verify-issues.sh` pass.
+
+A fixed entry claims that its tests catch the defect, and CI checks that
+claim on the pull request: `scripts/fail-to-pass.py` runs the test functions
+the PR adds or changes against the base commit's code, with the PR's `tests/`
+laid over it, and fails the `verify-issues` job when every test attributed to
+a newly fixed entry passes there. Name those tests in the entry's `fix_note`
+(for example, "reverting the fix fails `test_x`") so they are attributed to
+it; changed tests that no entry names are shared by the entries that name
+none. A test that cannot run on the old code, such as one that imports a name
+the fix introduces, is reported as inconclusive rather than as a failure, and
+an entry whose fix lives in `tests/` is not checked.
 
 ## Commits and PRs
 

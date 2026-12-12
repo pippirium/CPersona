@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import tempfile
 from typing import NamedTuple
 
@@ -160,7 +161,13 @@ def open_lock(path: str) -> int:
 
 # The advisory lock a descriptor from ``open_lock`` is held with: an exclusive lock,
 # waited for. Shared by the alias ledger and the calibration sidecar, the two files
-# several server processes rewrite whole.
+# several server processes rewrite whole, and by the local service (service.py).
+#
+# ``try_lock_file`` takes the same lock without waiting: True when the descriptor
+# now holds it, False when another descriptor holds it; any other failure raises.
+# For a lock that stands for a process being alive rather than for a short
+# section: whoever finds it held knows the holder is still running, and the
+# system drops it when the holder ends, however it ends.
 if os.name == "nt":
     import msvcrt
 
@@ -171,6 +178,16 @@ if os.name == "nt":
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
 
+    def try_lock_file(fd: int) -> bool:
+        # LK_NBLCK tries once; a byte locked through another handle is refused
+        # with EACCES, which Python raises as PermissionError.
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except PermissionError:
+            return False
+        return True
+
     def unlock_file(fd: int) -> None:
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
@@ -180,6 +197,15 @@ else:
 
     def lock_file(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def try_lock_file(fd: int) -> bool:
+        # flock belongs to the open file description, so another open() of the
+        # same file is refused here even in the process that holds the lock.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
 
     def unlock_file(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -253,6 +279,27 @@ def mode_bits_are_enforced(platform_name: str | None = None) -> bool:
     return (os.name if platform_name is None else platform_name) == "posix"
 
 
+def read_private(path: str) -> str:
+    """The text of ``path``, a regular file this user owns that no one else can reach.
+
+    For a secret this package wrote with ``open_private`` and reads back by name.
+    A file that is not that one would choose the secret for whoever placed it, so
+    it raises: ``OSError`` for a symlink at the final component (refused as
+    ``open_private`` refuses one), ``ValueError`` for anything but a regular file,
+    and, where mode bits are the access control, for another owner or any group or
+    other bit.
+    """
+    # bug-916: O_NONBLOCK so a FIFO at the path cannot block the open.
+    fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd) as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        if mode_bits_are_enforced() and (st.st_uid != os.geteuid() or st.st_mode & 0o077):
+            raise ValueError(f"{path} is not owner-only")
+        return f.read()
+
+
 def owned_paths() -> list[OwnedPath]:
     """Every path this package places, asked of the module that places it.
 
@@ -269,7 +316,8 @@ def owned_paths() -> list[OwnedPath]:
     """
     import glob as _glob
 
-    from cpersona import block_index, coarse_index, config, update_check, vector_index
+    from cpersona import block_index, coarse_index, config, recall_log, tool_surface, update_check, vector_index
+    from cpersona.dashboard import remote as dashboard_remote
 
     db = config.DB_PATH
     if db == ":memory:":
@@ -282,6 +330,7 @@ def owned_paths() -> list[OwnedPath]:
         OwnedPath(f"{db}-shm", "file", "the shared-memory index for the write-ahead log"),
         OwnedPath(sidecar, "file", "the calibrated thresholds that decide recall breadth"),
         OwnedPath(update_check.cache_path(), "file", "the cached release verdict"),
+        OwnedPath(tool_surface.record_path(), "file", "whether the store is new, which decides the tools it shows"),
         OwnedPath(config.alias_ledger_path(), "file", "which memory space each caller reaches"),
     ]
     out += [
@@ -296,7 +345,18 @@ def owned_paths() -> list[OwnedPath]:
         for table in ("memories", "episodes")
     ]
     out.append(OwnedPath(block_index.index_path(), "file", "the embedding sign bits of every block row"))
-    # Written by _back_up_calibration_sidecar under a name it mints, so the
+    # bug-917: the dashboard's key signs its session cookies and the local
+    # dashboard's sign-in proofs.
+    out.append(OwnedPath(dashboard_remote.key_path(db), "file", "the key that signs dashboard sessions and sign-in proofs"))
+    # The recall log keeps each query's text beside the store (recall_log.py).
+    log = recall_log.log_path()
+    if log:
+        out += [
+            OwnedPath(log, "file", "the text of recent queries and the traces of their recalls"),
+            OwnedPath(f"{log}-wal", "file", "the recall log's write-ahead log"),
+            OwnedPath(f"{log}-shm", "file", "the shared-memory index for the recall log's write-ahead log"),
+        ]
+    # Written by _backup_calibration_sidecar under a name it mints, so the
     # pattern is the only way to name them; it is the one the pruner uses.
     out += [
         OwnedPath(p, "file", "a previous generation of the calibrated thresholds")
@@ -305,4 +365,21 @@ def owned_paths() -> list[OwnedPath]:
     directory = os.path.dirname(db)
     if directory:
         out.append(OwnedPath(directory, "dir", "the files above"))
+    # The local services' records (service.py): each holds the token that reaches a
+    # service, and through it that service's store; the logs hold what the services
+    # wrote. Named by pattern, since a record is named for a store and a version.
+    from cpersona import service
+
+    services = service.service_dir()
+    for pattern, holds in (
+        ("*.json", "the token that reaches a local service and its store"),
+        ("*.log", "what a local service wrote to its log"),
+    ):
+        out += [OwnedPath(p, "file", holds) for p in sorted(_glob.glob(os.path.join(_glob.escape(services), pattern)))]
+    out.append(OwnedPath(services, "dir", "the local services' records and logs"))
+    # The dashboard's list of stores (known_stores.py) holds the settings each
+    # store's local service runs with, API keys among them.
+    from cpersona import known_stores
+
+    out.append(OwnedPath(known_stores.path(), "file", "the stores the dashboard opens, and the settings their services run with"))
     return out

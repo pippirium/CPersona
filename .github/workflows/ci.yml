@@ -32,8 +32,8 @@ concurrency:
   # The event is part of the group because a scheduled run's ref is master, the
   # same ref a push to master runs on. Sharing one group, the scheduled run
   # cancels the push run in progress, and it skips every gate except
-  # wheel-smoke and container itself, so that commit never gets test, lint or
-  # mutation results while its newest run reads green. Successive pushes to one
+  # wheel-smoke, test-order and container itself, so that commit never gets
+  # test, lint or mutation results while its newest run reads green. Successive pushes to one
   # ref still share a group, which is what cancel-in-progress is for.
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -63,10 +63,19 @@ jobs:
     # bug-122 (2.5.0b1 audit C02): the issue registry is the regression contract —
     # 113+ documented patterns pinned to files. It was verified only by hand, so a
     # refactor could silently strip a fix marker (stale pin) without CI noticing.
+    #
+    # On a pull request it also checks the other half of a fixed entry: that the
+    # tests the pull request added or changed fail on the code from before the
+    # fix. A fix_note saying "reverting this fails test_x" was self-reported until
+    # then; a test that passes with the defect present pins nothing.
     if: github.event_name != 'schedule'  # locked/pinned — see lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A pull request is checked out as GitHub's merge commit, whose first
+          # parent is the base it merges into: the code from before the fix.
+          fetch-depth: 2
       - name: Verify issue registry
         run: bash scripts/verify-issues.sh
       - name: Verify mutation-waiver registry
@@ -74,6 +83,20 @@ jobs:
         # sync). Fails only on a MALFORMED registry (hard problems); expiry and
         # code-drift are advisory until L6 (#299) turns on --strict.
         run: python3 scripts/mutation_waivers.py
+      - name: Install uv
+        if: github.event_name == 'pull_request'
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Sync dependencies
+        if: github.event_name == 'pull_request'
+        run: uv sync --locked --dev --python 3.13
+      - name: Fail-to-pass (pull requests that fix a registered defect)
+        # Fails only when every test attributed to a newly fixed entry passes on
+        # the base commit's code. A test that cannot run there is inconclusive,
+        # and a pull request with no newly fixed entry is skipped in seconds.
+        if: github.event_name == 'pull_request'
+        run: uv run python scripts/fail-to-pass.py --base HEAD^1 --json-out fail-to-pass-report.json
 
   version-map:
     # What the site publishes, what SUPPORT.md says is supported, and what the
@@ -128,12 +151,52 @@ jobs:
       - name: Run tests
         run: uv run pytest
 
+  test-order:
+    # Every other job runs the suite in one order, file by file and top to
+    # bottom, so a test that passes only because an earlier one left the state it
+    # needs, or that breaks a later one, stays hidden until the order changes.
+    # On every pull request the suite also runs backwards: deterministic, and
+    # beside `test`, so it adds little to the time a pull request waits. Weekly it
+    # runs backwards and in three random orders seeded by the run number, which
+    # the log prints so a failure reproduces locally with the same
+    # CPERSONA_TEST_ORDER (tests/conftest.py). Random orders find dependences that
+    # reversing misses: of the first four found, reversing caught one and random
+    # orders all four. A job of its own rather than a dimension of `test`: adding
+    # one to that matrix would rename its checks.
+    if: github.event_name == 'schedule' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ${{ fromJSON(github.event_name == 'schedule' && '["reverse", "shuffle-1", "shuffle-2", "shuffle-3"]' || '["reverse"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Sync dependencies (incl. test toolchain)
+        run: uv sync --locked --dev --python 3.13
+      - name: Run tests in another order
+        run: |
+          case "${{ matrix.order }}" in
+            reverse) order=reverse ;;
+            *) order="shuffle:${{ github.run_number }}.${{ matrix.order }}" ;;
+          esac
+          echo "CPERSONA_TEST_ORDER=$order"
+          CPERSONA_TEST_ORDER="$order" uv run pytest
+
   windows-index:
     # Windows refuses to replace a file another handle still maps, which POSIX
     # allows — so a defect in how the contiguous index is held while it is
     # rebuilt cannot show on the Ubuntu jobs. A production user runs on Windows.
     # It also runs the Claude Code hook example, whose point is to survive a
-    # Windows console's encoding. The rest of the suite assumes POSIX file modes.
+    # Windows console's encoding, and the local-service tests: how a service
+    # is started detached, found, told apart from a dead one and stopped is
+    # different code on Windows (no fork, no sessions, a lock a second handle
+    # cannot take), and a stdio launch depends on all of it. The rest of the
+    # suite assumes POSIX file modes.
     if: github.event_name != 'schedule'  # locked/pinned — see lint
     runs-on: windows-latest
     timeout-minutes: 15
@@ -146,8 +209,10 @@ jobs:
       - name: Sync dependencies (incl. test toolchain)
         run: uv sync --locked --dev --python 3.13
       - name: Run the index tests
-        # pyproject's timeout_method is "signal", which needs SIGALRM; Windows has none.
-        run: uv run pytest tests/test_vector_index_rebuild_while_loaded.py tests/test_vector_index_builder.py tests/test_agent_plugin.py -q -o timeout_method=thread
+        # The thread timeout is named because pytest-timeout's signal method needs SIGALRM; Windows has none.
+        run: uv run pytest tests/test_vector_index_rebuild_while_loaded.py tests/test_vector_index_builder.py tests/test_agent_plugin.py tests/test_dashboard_shortcut.py::test_a_block_spanning_lines_runs_in_windows_powershell -q -o timeout_method=thread
+      - name: Run the local-service tests
+        run: uv run pytest tests/test_local_service.py -q -o timeout_method=thread
 
   docs-facts:
     # Goal: hand-written numbers in current-state docs (README, the bundled
@@ -177,6 +242,46 @@ jobs:
         run: uv sync --locked --dev --python 3.13
       - name: Check docs facts against source
         run: uv run python scripts/check-docs-facts.py
+
+  dashboard-a11y:
+    # Goal: the bundled dashboard's pages pass axe-core's WCAG 2.2 A and AA rules
+    # in both themes and both layouts, and none scrolls sideways at 1024 px. A
+    # review of the pages found text below 4.5:1 and an aria attribute on <body>
+    # that no unit test could see; the colour tokens are also pinned by
+    # tests/test_design_tokens.py, this job checks the rendered result. The
+    # script plants a low-contrast paragraph on the first page and fails unless
+    # axe reports it, so an axe that never ran cannot pass as clean.
+    if: github.event_name != 'schedule'  # locked/pinned — see lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Sync dependencies
+        run: uv sync --locked --python 3.13
+      - uses: actions/setup-node@v4
+        with:
+          # The check talks to Chrome through the global WebSocket (Node 22+).
+          node-version: 22
+      - name: Install axe-core
+        run: npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/axe" axe-core@4.14.0
+      - name: Build a sample store
+        run: uv run --frozen python scripts/dashboard-fixture.py "$RUNNER_TEMP/sample.db"
+      - name: Check the pages
+        run: |
+          uv run --frozen cpersona dashboard --db "$RUNNER_TEMP/sample.db" --port 48700 --no-browser > "$RUNNER_TEMP/dashboard.log" 2>&1 &
+          dashboard=$!
+          # Stop the dashboard when this step ends, pass or fail. Left running,
+          # its `uv run` keeps uv's cache in use, and setup-uv's post step (a
+          # `uv cache prune`, run only after a cache miss) waits for it until
+          # uv's 300-second lock timeout fails the job.
+          trap 'kill "$dashboard" 2>/dev/null || true; wait "$dashboard" 2>/dev/null || true' EXIT
+          node scripts/dashboard-a11y.mjs --log "$RUNNER_TEMP/dashboard.log" \
+            --axe "$RUNNER_TEMP/axe/node_modules/axe-core/axe.min.js" \
+            --chrome "$(command -v google-chrome || command -v chromium)"
 
   wheel-smoke:
     # bug-181: the wheel no longer ships the vendored modules nothing imports.
@@ -236,7 +341,7 @@ jobs:
           )
           "
 
-  mutation-proof:
+  mutation-proof-shard:
     # First increment: the 2.5.2 refactor seams are guarded by
     # scripts/mutation-proof.py, which applies each hand-authored mutation, runs
     # the suite, and asserts the mutant is CAUGHT (or is a documented equivalent
@@ -248,12 +353,26 @@ jobs:
     # Pinned to 3.13 only to bound cost: the mutations exercise handler logic, not
     # stdlib version edges, so a second Python version would add runtime without
     # adding signal.
+    #
+    # Split into shards that run side by side, because one job running every
+    # mutation in turn took 15 to 20 minutes and decided how long CI took. Every
+    # shard still runs the whole suite unmutated first, and together the shards
+    # run every mutation exactly once (tests/test_mutation_proof_shard.py), so
+    # what a green run proves is unchanged. The count of shards is the length of the
+    # `shard` list below; the job name and `--shard` read it from the matrix.
     if: github.event_name != 'schedule'  # locked/pinned — see lint
     runs-on: ubuntu-latest
+    name: mutation-proof (${{ matrix.shard }}/${{ strategy.job-total }})
+    strategy:
+      # One shard's red must not cancel the others: each reports its own
+      # mutations, and a cancelled shard hides which seams it would have shown.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     # Each mutant runs its own test files first and falls back to the full suite
-    # only when they stay green, so a normal run is a few minutes. The ceiling
-    # stays at 30 minutes for the case where every `tests` list goes stale and
-    # every mutant falls back; each test remains bounded by its 60s timeout.
+    # only when they stay green. The ceiling stays at 30 minutes for the case
+    # where every `tests` list goes stale and every mutant falls back; each test
+    # remains bounded by its 60s timeout.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -264,7 +383,20 @@ jobs:
       - name: Sync dependencies (incl. test toolchain)
         run: uv sync --locked --dev --python 3.13
       - name: Mutation proof (2.5.2 refactor seams)
-        run: uv run --frozen python scripts/mutation-proof.py
+        run: uv run --frozen python scripts/mutation-proof.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+
+  mutation-proof:
+    # The one check that says whether every shard above passed, under the name
+    # the mutation proof had before it was split, so what reads the checks of a
+    # pull request by name keeps reading one result. `always()` makes it run,
+    # and fail, when a shard failed or was cancelled; without it a failed shard
+    # would leave this job skipped, which reads as nothing to check.
+    if: always() && github.event_name != 'schedule'
+    needs: mutation-proof-shard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard passed
+        run: test "${{ needs.mutation-proof-shard.result }}" = success
 
   mutation-diff:
     # Lane L1: ADVISORY, non-blocking mutation testing scoped

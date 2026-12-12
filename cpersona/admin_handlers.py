@@ -9,6 +9,7 @@ Accesses `vector._embedding_client` (remote vector index sync) and
 
 import base64
 import contextlib
+import functools
 import glob
 import hashlib
 import json
@@ -34,6 +35,7 @@ from cpersona import config
 from cpersona import fileperms
 from cpersona import generation
 from cpersona import nodes
+from cpersona import recall_log
 from cpersona import session
 from cpersona import tasks
 from cpersona import vector
@@ -72,6 +74,14 @@ from cpersona.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _key_field_too_long(**fields: object) -> str | None:
+    """store's key-field bound (bug-1017), imported lazily as this module's other
+    names from memory_handlers are."""
+    from cpersona.memory_handlers import _key_field_too_long as too_long
+
+    return too_long(**fields)
 
 
 def _warn_if_unscoped(operation: str, row_id: int, agent_id: str) -> None:
@@ -132,6 +142,10 @@ async def do_update_profile(agent_id: str, profile: str = "", session_key: str =
     # branch above stays true: that one is a skip, and nothing is wrong with it.
     if not profile:
         return {"ok": False, "profiles_updated": 0, "reason": "empty profile"}
+    # bug-1017: agent_id keys the profiles row, so it takes store's bound.
+    too_long = _key_field_too_long(agent_id=agent_id)
+    if too_long:
+        return {"ok": False, "profiles_updated": 0, "reason": too_long}
 
     profile, truncated = sanitize_profile_with_flag(profile)
     if not profile:
@@ -289,7 +303,9 @@ async def do_list_memories(agent_id: str, limit: int, project_id: str | None = N
         source = {}
         try:
             source = json.loads(row[5]) if row[5] else {}
-        except (json.JSONDecodeError, TypeError):
+        # A source nested deeper than json.loads can read lists as {} like any
+        # other unreadable one, instead of failing the whole listing (bug-931).
+        except (json.JSONDecodeError, TypeError, RecursionError):
             pass
         memories.append(
             {
@@ -524,6 +540,13 @@ async def do_list_folder_view(
         }
 
     kids = sorted((row for row in tree if row[1] == node), key=lambda row: (row[3], row[0]))
+    # bug-1010: each record joins the child folder its chain passes through, in one
+    # pass over the records rather than one per child folder.
+    below: dict[int, list] = {row[0]: [] for row in kids}
+    for e in under:
+        for folder_id in above.get(e[4], ()):
+            if folder_id in below:
+                below[folder_id].append(e)
     direct = sorted(
         (e for e in under if e[4] == node),
         key=lambda e: (e[2] is not None, e[2] or datetime.min.replace(tzinfo=timezone.utc), e[0]),
@@ -536,7 +559,7 @@ async def do_list_folder_view(
         "level": "folder",
         "depth": len(path) - 2,
         "children": [
-            {"name": row[2], **summary([e for e in under if row[0] in above.get(e[4], {0})])} for row in kids
+            {"name": row[2], **summary(below[row[0]])} for row in kids
         ],
         "direct_count": len(direct),
         "refs": [e[0] for e in direct[: _clamp_limit(limit, LIST_MEMORIES_MAX_ROWS)]],
@@ -718,6 +741,8 @@ async def do_delete_memory(memory_id: int, agent_id: str = "", session_key: str 
         return _by_id_refusal(
             memory_id, agent_id, f"Memory {memory_id} is locked and cannot be deleted"
         )
+    if session.PREVIEW.get():
+        return {"ok": True, "dry_run": True, "would_delete_id": memory_id}
 
     # bug-024: fold `AND locked = 0` into the DML so a lock_memory that commits
     # locked=1 between the SELECT above and this DELETE (a concurrent call over the
@@ -829,6 +854,11 @@ async def do_update_memory(
         holder_id = await _same_bucket_holder(db, memory_id, content)
     if holder_id is not None:
         return _held_elsewhere_refusal(memory_id, holder_id)
+    if session.PREVIEW.get():
+        preview = {"ok": True, "dry_run": True, "would_update_id": memory_id}
+        if truncated:
+            preview["truncated"] = True
+        return preview
 
     # bug-011: recompute the embedding for the new text with the same policy as
     # do_store. On failure (or no client) the BLOB is NULLed rather than left
@@ -1023,6 +1053,7 @@ def _purge_agent_calibration(agent_id: str) -> bool:
     # this tells it that what it is measuring was deleted, so it discards the result
     # instead of writing it back after this function has run.
     vector._note_agent_calibration_purge(agent_id)
+    owned_before = {axis: agent_id in vector._calibration_authority[axis] for axis in vector._CALIBRATION_AGENT_AXES}
     # This is the textbook deliberate removal, so claim it: the rewrite below can
     # fail (OSError -> _save_calibration_state returns False) and leave the agent
     # in the file, and without the claim the very next calibration would carry
@@ -1033,12 +1064,19 @@ def _purge_agent_calibration(agent_id: str) -> bool:
     # calibration's are. Without it the rewrite is not made, and the claim above keeps
     # the removal pending, so the next calibration does not carry the agent back.
     with _calibration_sidecar_locked() as held:
-        state = _load_calibration_state() if held else None
+        # Unreadable, or not read at all without the lock: what the file holds is unknown.
+        state, unknown = _read_calibration_sidecar() if held else (None, True)
         if state is not None:
             for _key in ("agent_thresholds", "agent_fused_gates", "agent_betas"):
                 _sub = state.get(_key)
                 if isinstance(_sub, dict):
                     removed_cal = (_sub.pop(agent_id, None) is not None) or removed_cal
+            # bug-611: the agent's own calibration time goes with its entries. It is not
+            # a reason to rewrite on its own: a time with no threshold beside it is read
+            # by nothing.
+            _times = state.get("agent_calibrated_at")
+            if isinstance(_times, dict):
+                _times.pop(agent_id, None)
             if removed_cal:
                 purged = _save_calibration_state(
                     state.get("embedding_dim"),
@@ -1057,12 +1095,18 @@ def _purge_agent_calibration(agent_id: str) -> bool:
                     # calibration from this one stamp, so restamping it here made a
                     # months-old calibration of every other agent read as fresh.
                     calibrated_at=state.get("calibrated_at"),
+                    agent_calibrated_at=state.get("agent_calibrated_at") or {},
+                    gate_unavailable=state.get("gate_unavailable"),
                 )
                 # The removal is on disk, so it is no longer pending: a later calibration
                 # of a same-id agent by another process must not be deleted again here.
                 if purged:
                     for _axis in vector._CALIBRATION_AGENT_AXES:
                         vector._calibration_pending[_axis].discard(agent_id)
+        if not removed_cal and not unknown:
+            # bug-1027: nothing here and nothing in the file (absent, or read and
+            # without this agent), so the claim made above has no removal to carry.
+            vector._release_agent_calibration_claim(agent_id, owned_before)
     return removed_cal
 
 
@@ -1199,7 +1243,7 @@ async def _purge_agent_remote_namespace(agent_id: str) -> None:
 
 
 async def do_delete_agent_data(agent_id: str, session_key: str = "") -> dict:
-    """Delete ALL data for a specific agent (memories, profiles, episodes)."""
+    """Delete ALL data for a specific agent (memories, profiles, episodes, recall log rows)."""
     key, _declared = resolve_session_key(session_key)
     if session.is_paused_for(key):
         return session.make_skipped_response(
@@ -1227,6 +1271,7 @@ async def do_delete_agent_data(agent_id: str, session_key: str = "") -> dict:
     _purge_agent_calibration(agent_id)
     dropped_indexes = _purge_local_vector_index(counts)
     await _purge_agent_remote_namespace(agent_id)
+    recall_log.purge_agent(agent_id)  # bug-913: its query text goes with it
 
     result = {"ok": True, "agent_id": agent_id, **counts}
     if dropped_indexes:
@@ -1725,6 +1770,8 @@ def _save_calibration_state(
     agent_betas: dict | None = None,
     scoring_version: str | None | object = _LIVE,
     calibrated_at: str | None | object = _LIVE,
+    agent_calibrated_at: dict | None = None,
+    gate_unavailable: dict | None = None,
 ) -> bool:
     """Persist calibrated thresholds + the embedding fingerprint to the sidecar.
 
@@ -1752,6 +1799,18 @@ def _save_calibration_state(
     stored value through, so dropping an agent cannot launder a stale sidecar into
     looking freshly calibrated. ``calibrated_at`` follows the same rule: it defaults
     to now, and the rewrite passes the stored time through.
+
+    bug-611 (2.6.18): ``calibrated_at`` is one stamp for the whole file, and every
+    per-agent calibration restamped it, so calibrating one agent made every other
+    agent's months-old calibration read as fresh. ``agent_calibrated_at`` records when
+    each agent was last measured; ``calibrated_at`` stays the time of the last global
+    measurement, and deep_check reads an agent's own time first. Additive: older code
+    ignores the key, and an agent without an entry falls back to ``calibrated_at``.
+
+    bug-807 (2.6.18): ``gate_unavailable`` records that the startup guard tried to
+    calibrate the recall gate and the store gave too few samples, with the embedded-row
+    count it saw, so the next boot restores instead of recalibrating the whole store
+    again until the store has grown (``_gate_worth_retrying``).
     """
     if scoring_version is _LIVE:
         scoring_version = _live_fingerprint()
@@ -1768,17 +1827,27 @@ def _save_calibration_state(
         "fused_gate_signal": fused_gate_signal,
         "agent_betas": agent_betas or {},
         "calibrated_at": calibrated_at,
+        "agent_calibrated_at": agent_calibrated_at or {},
     }
+    if gate_unavailable:
+        payload["gate_unavailable"] = gate_unavailable
     path = _calibration_sidecar_path()
-    tmp = f"{path}.tmp.{os.getpid()}"
+    tmp = ""
     try:
+        # bug-1030: a temp file this call creates (O_EXCL, a name no one can know in
+        # advance), so a file placed beside the sidecar cannot become the sidecar.
+        tmp = fileperms.temp_beside(path)
         with fileperms.open_private(tmp, "w") as fh:
             json.dump(payload, fh)
         os.replace(tmp, path)
         return True
-    except OSError as exc:
+    except BaseException as exc:
+        # Each temp name is new, so one left behind is never reused: remove it
+        # whatever the failure.
         with contextlib.suppress(OSError):
             os.remove(tmp)
+        if not isinstance(exc, OSError):
+            raise
         logger.warning("Could not persist calibration sidecar: %s", exc)
         return False
 
@@ -1802,7 +1871,12 @@ def _read_calibration_sidecar() -> tuple[dict | None, bool]:
     path = _calibration_sidecar_path()
     try:
         with open(path) as fh:
-            return json.load(fh), False
+            state = json.load(fh)
+        # bug-810: valid JSON that is not an object (a list, a string, a number, null)
+        # holds no calibration either, and every caller reads it with .get().
+        if not isinstance(state, dict):
+            raise ValueError(f"expected a JSON object, found {type(state).__name__}")
+        return state, False
     except FileNotFoundError:
         return None, False
     except (OSError, ValueError) as exc:
@@ -1979,6 +2053,21 @@ def _calibration_signal() -> str | None:
     if config.RECALL_MODE in ("rsf", "rrf"):
         return config.RECALL_MODE
     return None
+
+
+def _without_gates_of_another_signal(state: dict | None) -> dict | None:
+    """The sidecar payload without recall gates measured on another signal (bug-1015).
+
+    A gate is a value on the scale of the score it was measured on, and recall compares
+    every agent's gate with the score of the one live signal. Gates stored under another
+    one (a sidecar written under another recall mode or confidence ordering before the
+    fingerprint carried them) are neither restored nor carried, so calibrating one agent
+    cannot put the others' gates to work on its signal. The startup guard then measures
+    new gates, as for a sidecar that holds none.
+    """
+    if not state or state.get("fused_gate_signal") == _calibration_signal():
+        return state
+    return {**state, "global_fused_gate": None, "agent_fused_gates": {}, "fused_gate_signal": None}
 
 
 async def _calibrate_fused_gate(
@@ -2214,6 +2303,41 @@ def _null_distribution(vecs):
     return sim_matrix, pairwise_sims
 
 
+def _null_threshold_stats(vecs, method: str, z_factor: float, percentile: float, pos_sims) -> tuple:
+    """The threshold statistics of one embedding sample: (stats, pair count, proxy source).
+
+    Positive proxy for the separation method (label-free). Preferred: temporal
+    adjacency (``pos_sims``: same-session memories ≈ related — a representative sample
+    of the related distribution). Fallback: nearest-neighbour max, used only when too
+    few temporally-adjacent pairs exist (it overestimates relatedness — extreme tail —
+    so the threshold trends high and recall suffers).
+
+    bug-983: synchronous on purpose. The similarity matrix and its upper triangle are
+    the O(n^2) part of a calibration, and they die when this returns, before the
+    caller's next await.
+    """
+    import numpy as np
+
+    sim_matrix, pairwise_sims = _null_distribution(vecs)
+    proxy_source = None
+    if method == "separation":
+        proxy_source = "temporal"
+        if pos_sims is None or len(pos_sims) < 10:
+            nn = sim_matrix.copy()
+            np.fill_diagonal(nn, -np.inf)
+            pos_sims = nn.max(axis=1)
+            proxy_source = "nn_fallback"
+    stats = _threshold_from_sims(
+        pairwise_sims,
+        method=method,
+        z_factor=z_factor,
+        percentile=percentile,
+        floor=CALIBRATE_FLOOR,
+        pos_sims=pos_sims,
+    )
+    return stats, len(pairwise_sims), proxy_source
+
+
 def _purged_during_calibration(agent_id: str) -> dict:
     """The answer of a calibration whose agent was deleted while it measured (bug-036).
 
@@ -2238,6 +2362,24 @@ def _purged_during_calibration(agent_id: str) -> dict:
 _CURRENT_PRECISION = object()
 
 
+def _holding_the_agent_as_measured(calibrate):
+    """Run a calibration with its agent held as being measured (bug-1027).
+
+    A delete_agent_data that lands while the calibration is suspended is counted for
+    the agents being measured and for no others, and the count is dropped when the
+    last calibration of the agent returns (``vector.measuring_agent_calibration``).
+    """
+
+    @functools.wraps(calibrate)
+    async def held(*args, **kwargs):
+        agent_id = kwargs["agent_id"] if "agent_id" in kwargs else args[0]
+        with vector.measuring_agent_calibration(agent_id):
+            return await calibrate(*args, **kwargs)
+
+    return held
+
+
+@_holding_the_agent_as_measured
 async def do_calibrate_threshold(
     agent_id: str,
     sample_size: int = 0,
@@ -2247,6 +2389,7 @@ async def do_calibrate_threshold(
     session_key: str = "",
     *,
     precision_override: float | None | object = _CURRENT_PRECISION,
+    server_owned: bool = False,
 ) -> dict:
     """Auto-calibrate the vector-similarity threshold from the embedding distribution.
 
@@ -2267,9 +2410,10 @@ async def do_calibrate_threshold(
     When no gate could be measured at the new beta and the agent holds one measured at
     its current beta, the stored beta is kept and the result carries
     ``precision_override_applied: false``.
-    """
-    import numpy as np
 
+    ``server_owned`` is the startup guard's, and no tool argument reaches it either: that
+    calibration is the server's own work and belongs to no session, so no pause skips it.
+    """
     # bug-053: sample_size is a caller-supplied MCP tool parameter that feeds both a
     # LIMIT scan and an O(n^2) dense cosine matrix (vecs @ vecs.T) + np.triu_indices
     # (and a copy on the separation path). An unclamped large value allocates multi-GB
@@ -2317,8 +2461,11 @@ async def do_calibrate_threshold(
     # shape (echo keys resolved above, computed fields nulled); the guard sits
     # AFTER the pure param validation so invalid input still returns the real
     # error response, pause or not (same doctrine as the import/merge gates).
+    # bug-812: the startup guard calls without a key, so a client's keyless pause that
+    # landed while it ran skipped the remaining agents, which the guard then counted as
+    # calibrated and later boots restored without measuring.
     key, _declared = resolve_session_key(session_key)
-    if session.is_paused_for(key):
+    if not server_owned and session.is_paused_for(key):
         return session.make_skipped_response(
             {
                 "ok": True,
@@ -2356,19 +2503,11 @@ async def do_calibrate_threshold(
         if sample_error is not None:
             return sample_error
 
-        sim_matrix, pairwise_sims = _null_distribution(vecs)
-
         n = len(vecs)
-        num_pairs = len(pairwise_sims)
+        sample_dim = int(vecs.shape[1])
         old_threshold = vector._get_vector_threshold(agent_id)
 
-        # Positive proxy for the separation method (label-free). Preferred: temporal
-        # adjacency (same-session memories ≈ related — a representative sample of the
-        # related distribution). Fallback: nearest-neighbour max, used only when too few
-        # temporally-adjacent pairs exist (it overestimates relatedness — extreme tail —
-        # so the threshold trends high and recall suffers).
         pos_sims = None
-        proxy_source = None
         if cal_method == "separation":
             # bug-395: the null sample above has already settled a width, and the
             # sweep below compares the two populations directly, so the positive proxy
@@ -2380,23 +2519,13 @@ async def do_calibrate_threshold(
                 CALIBRATE_TEMPORAL_WINDOW_MIN,
                 target_dim=int(vecs.shape[1]),
             )
-            proxy_source = "temporal"
-            if pos_sims is None or len(pos_sims) < 10:
-                nn = sim_matrix.copy()
-                np.fill_diagonal(nn, -np.inf)
-                pos_sims = nn.max(axis=1)
-                proxy_source = "nn_fallback"
 
-        stats = _threshold_from_sims(
-            pairwise_sims,
-            method=cal_method,
-            z_factor=z,
-            percentile=cal_percentile,
-            floor=CALIBRATE_FLOOR,
-            pos_sims=pos_sims,
-        )
+        # bug-983: the O(n^2) arrays live only inside this synchronous call, so none is
+        # alive at an await -- calibrations running at once never hold two matrices --
+        # and the sample goes before the simulate-query phase, which runs for minutes.
+        stats, num_pairs, proxy_source = _null_threshold_stats(vecs, cal_method, z, cal_percentile, pos_sims)
+        del vecs, pos_sims
         new_threshold = stats["threshold"]
-        sample_dim = int(vecs.shape[1])
         # The sidecar is fingerprinted with the corpus's modal width, the quantity the
         # startup guard compares it with. This sample's width answers for one agent (or
         # one random draw); persisted, it made a mixed-width corpus look changed on every
@@ -2487,6 +2616,9 @@ async def do_calibrate_threshold(
     # another server process lands wholly before this read or wholly after this write.
     with _calibration_sidecar_locked() as sidecar_lock_held:
         stored_state, stored_unreadable = _read_calibration_sidecar()
+        # bug-1015: neither refreshed into memory nor carried into the write below,
+        # where they would be saved under the signal this calibration measured.
+        stored_state = _without_gates_of_another_signal(stored_state)
         # An unreadable sidecar carries nothing, so the write below would replace the only
         # copy of every other agent's thresholds, gates and precision overrides with this
         # process's memory. The startup path copies the bytes aside first (bug-347); a
@@ -2515,7 +2647,13 @@ async def do_calibrate_threshold(
                 vector._get_precision_beta(agent_id),
             )
             fused_stats = None
-        if fused_stats is not None:
+        # bug-811: a gate measured at a new beta enters process memory with that beta,
+        # only once the sidecar holds both. Applied before the save, it stayed in force
+        # after a failed or skipped write that set_recall_precision reports as not applied.
+        held_gate = None
+        if fused_stats is not None and precision_override is not _CURRENT_PRECISION:
+            held_gate = fused_stats
+        elif fused_stats is not None:
             # The 0.1544 collapse produced zero log lines —
             # the gate is recall's effective filter, so a replacement is worth one.
             logger.info(
@@ -2558,6 +2696,26 @@ async def do_calibrate_threshold(
                 agent_betas.pop(agent_id, None)
             elif precision_override is not _CURRENT_PRECISION:
                 agent_betas[agent_id] = precision_override
+            # bug-611: only the entry this call measured is stamped now; every other
+            # agent keeps the time stored for it, read from the file under the same lock.
+            # A stale or absent payload carries nothing, as for the thresholds. An agent
+            # this process removed since its last write is not carried back.
+            measured_at = datetime.now(timezone.utc).isoformat()
+            agent_times = dict((stored_state or {}).get("agent_calibrated_at") or {}) if carried else {}
+            for removed in vector._calibration_pending["agent_thresholds"]:
+                if removed not in vector._agent_thresholds:
+                    agent_times.pop(removed, None)
+            if agent_id:
+                agent_times[agent_id] = measured_at
+            stored_global_time = (stored_state or {}).get("calibrated_at") if carried else None
+            # bug-807: the record of a gate the store could not calibrate stays until a
+            # gate exists; a calibration that measured one has nothing left to record.
+            gate_unavailable = (
+                None
+                if held_gate is not None or vector._fused_gate_signal is not None or not carried
+                else (stored_state or {}).get("gate_unavailable")
+            )
+            held_gates = {agent_id: held_gate["threshold"]} if held_gate is not None else {}
             sidecar_persisted = _save_calibration_state(
                 embedding_dim,
                 config.EMBEDDING_MODEL,
@@ -2567,12 +2725,36 @@ async def do_calibrate_threshold(
                 agent_fused_gates={
                     **carried.get("agent_fused_gates", {}),
                     **dict(vector._agent_fused_gates),
+                    **held_gates,
                 },
-                fused_gate_signal=carried.get("fused_gate_signal", vector._fused_gate_signal),
+                fused_gate_signal=(
+                    held_gate["signal"]
+                    if held_gate is not None
+                    else carried.get("fused_gate_signal", vector._fused_gate_signal)
+                ),
                 agent_betas=agent_betas,
+                calibrated_at=(
+                    measured_at if not agent_id or stored_global_time is None else stored_global_time
+                ),
+                agent_calibrated_at=agent_times,
+                gate_unavailable=gate_unavailable,
             )
             if sidecar_persisted:
                 vector._clear_calibration_pending()
+                if held_gate is not None:
+                    logger.info(
+                        "Fused gate [%s]: %s -> %.4f (signal=%s, beta=%s)",
+                        agent_id,
+                        vector._agent_fused_gates.get(agent_id, "unset"),
+                        held_gate["threshold"],
+                        held_gate["signal"],
+                        gate_beta,
+                    )
+                    # On disk already, so claimed rather than pending, as the beta is.
+                    vector._agent_fused_gates[agent_id] = held_gate["threshold"]
+                    vector._fused_gate_signal = held_gate["signal"]
+                    vector._claim_agent_calibration(agent_id, "agent_fused_gates")
+                    vector._claim_global_calibration("fused_gate_signal")
         elif not sidecar_lock_held:
             logger.warning(
                 "Not persisting calibration: the lock on the sidecar at %s could not be "
@@ -2868,6 +3050,7 @@ def _restore_calibration_state(state: dict) -> None:
     first; restoring over them brought the deleted agent's calibration back, or
     replaced the measurement the calibration then saved with the stale stored value.
     """
+    state = _without_gates_of_another_signal(state)  # bug-1015
     pending_globals = vector._global_calibration_pending
     global_threshold = state.get("global_threshold")
     if global_threshold is not None and "global_threshold" not in pending_globals:
@@ -2887,6 +3070,71 @@ def _restore_calibration_state(state: dict) -> None:
         for stored_agent_id in state.get(axis) or {}:
             vector._claim_agent_calibration(stored_agent_id, axis)
     vector._claim_global_calibration(*vector._CALIBRATION_GLOBAL_AXES)
+
+
+async def _embedded_memory_count() -> int:
+    """How many memories in the whole store carry an embedding (bug-807).
+
+    Deliberately global, like ``_corpus_embedding_dim``: the startup guard calibrates
+    the whole store, and what it records about a gate it could not calibrate is about
+    the store, not one agent.
+    """
+    iso = isolation_where(agent_id=None)
+    async with connection() as db:
+        rows = await db.execute_fetchall(
+            f"SELECT COUNT(*) FROM memories WHERE embedding IS NOT NULL{iso.and_clause}", iso.params
+        )
+    return int(rows[0][0]) if rows else 0
+
+
+#: bug-807: the store must grow by this share of the embedded rows the last attempt saw,
+#: and by at least GATE_RETRY_MIN_NEW_ROWS rows, before the startup guard tries again to
+#: calibrate a recall gate it found too few samples for.
+GATE_RETRY_GROWTH = 0.25
+GATE_RETRY_MIN_NEW_ROWS = 10
+
+
+def _gate_worth_retrying(record: object, embedded_rows: int) -> bool:
+    """Whether the store has grown enough since a gate attempt that lacked samples.
+
+    The gate needs pseudo-queries with a recalled row stored close to them in time
+    (``_calibrate_fused_gate``); a store that gave too few has to grow before another
+    attempt can find more. A record that cannot be read is worth retrying, so a damaged
+    field costs one calibration rather than suppressing every later one.
+    """
+    if not isinstance(record, dict):
+        return True
+    seen = record.get("embedded_rows")
+    if not isinstance(seen, int) or isinstance(seen, bool) or seen < 0:
+        return True
+    return embedded_rows >= max(seen + GATE_RETRY_MIN_NEW_ROWS, math.ceil(seen * (1 + GATE_RETRY_GROWTH)))
+
+
+def _record_gate_unavailable(embedded_rows: int) -> bool:
+    """Add the bug-807 record to the sidecar this boot just wrote, under its lock."""
+    with _calibration_sidecar_locked() as lock_held:
+        if not lock_held:
+            return False
+        state, unreadable = _read_calibration_sidecar()
+        if state is None or unreadable:
+            return False
+        return _save_calibration_state(
+            state.get("embedding_dim"),
+            state.get("embedding_model"),
+            state.get("global_threshold"),
+            state.get("agent_thresholds") or {},
+            global_fused_gate=state.get("global_fused_gate"),
+            agent_fused_gates=state.get("agent_fused_gates") or {},
+            fused_gate_signal=state.get("fused_gate_signal"),
+            agent_betas=state.get("agent_betas") or {},
+            scoring_version=state.get("scoring_version"),
+            calibrated_at=state.get("calibrated_at"),
+            agent_calibrated_at=state.get("agent_calibrated_at") or {},
+            gate_unavailable={
+                "embedded_rows": embedded_rows,
+                "at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
 
 
 async def ensure_calibrated_on_startup(auto_calibrate: bool, on_model_change: bool) -> dict:
@@ -2929,6 +3177,20 @@ async def ensure_calibrated_on_startup(auto_calibrate: bool, on_model_change: bo
         # would otherwise fire.)
         if not (config.FUSED_GATE_ENABLED and vector._fused_gate_signal is None):
             return {"action": "restored", "embedding_dim": state.get("embedding_dim")}
+        # bug-807: a store too small or too sparse in time to give the gate its samples
+        # gave none at the last boot either, and recalibrating it again re-ran a full
+        # calibration of every agent beside serving and redrew the store-wide threshold
+        # on every restart, while the gate stayed uncalibrated. The attempt is recorded,
+        # and the next one waits until the store has grown.
+        record = state.get("gate_unavailable")
+        if record is not None:
+            embedded_rows = await _embedded_memory_count()
+            if not _gate_worth_retrying(record, embedded_rows):
+                return {
+                    "action": "restored",
+                    "embedding_dim": state.get("embedding_dim"),
+                    "gate_unavailable": record,
+                }
         logger.info("Calibration sidecar has no recall-gate signal; calibrating the gate.")
 
     # bug-184 follow-on: skipping the restore drops the operator's knob-3 precision
@@ -3024,7 +3286,7 @@ async def ensure_calibrated_on_startup(auto_calibrate: bool, on_model_change: bo
             _live_fingerprint(),
         )
 
-    global_result = await do_calibrate_threshold(agent_id="")
+    global_result = await do_calibrate_threshold(agent_id="", server_owned=True)
     agents = []
     if global_result.get("ok"):
         # Deliberate corpus-wide agent enumeration (typed no-filter helper —
@@ -3036,9 +3298,17 @@ async def ensure_calibrated_on_startup(auto_calibrate: bool, on_model_change: bo
                 iso_all.params,
             )
         for (aid,) in agent_rows:
-            r = await do_calibrate_threshold(agent_id=aid)
+            r = await do_calibrate_threshold(agent_id=aid, server_owned=True)
             if r.get("ok"):
                 agents.append(aid)
+
+    # bug-807: a calibration that ran and still produced no gate is recorded, so the
+    # next boot does not repeat it on the same store.
+    gate_unavailable = None
+    if global_result.get("ok") and config.FUSED_GATE_ENABLED and vector._fused_gate_signal is None:
+        embedded_rows = await _embedded_memory_count()
+        if _record_gate_unavailable(embedded_rows):
+            gate_unavailable = {"embedded_rows": embedded_rows}
 
     if replaced is not None:
         # The per-calibration log lines above each printed
@@ -3083,7 +3353,9 @@ async def ensure_calibrated_on_startup(auto_calibrate: bool, on_model_change: bo
 
     return {
         "action": (
-            "gate_calibrated" if restored
+            # bug-807: a restored boot that tried the gate and got none did not
+            # calibrate one, and must not say it did.
+            ("gate_unavailable" if gate_unavailable is not None else "gate_calibrated") if restored
             else "recalibrated" if dim_changed
             else "recalibrated_scoring" if scoring_stale
             # bug-347: an existing file that did not parse is not a first-ever boot, and
@@ -3102,6 +3374,7 @@ async def ensure_calibrated_on_startup(auto_calibrate: bool, on_model_change: bo
         # the boots (initial, plain auto-calibrate) that replace nothing stale.
         "sidecar_backup": sidecar_backup,
         "calibration_replaced": replaced,
+        "gate_unavailable": gate_unavailable,
     }
 
 
@@ -3180,6 +3453,27 @@ def _imported_label(record: dict, blob: bytes | None) -> str:
     return label
 
 
+def _restorable_embedding(
+    record: dict, tally: "_ImportTally", line_num: int, kind: str, stored: str, original: str
+) -> bytes | None:
+    """The file's embedding, if it still describes the text being stored.
+
+    bug-813: the vector was computed from the file's text. When sanitising changed
+    that text (cap, annotation strip, trim), the vector describes words the row no
+    longer holds, so the row is stored without one and the null-embedding repair
+    re-embeds it from the stored text.
+    """
+    if stored != original:
+        if record.get("embedding_b64"):
+            tally.errors.append(
+                f"Line {line_num}: {kind} embedding not restored (the text was changed on "
+                "import); the row is stored without one and check_health's null-embedding "
+                "repair can re-embed it"
+            )
+        return None
+    return _decode_embedding(record, tally, line_num, kind)
+
+
 def _decode_embedding(record: dict, tally: "_ImportTally", line_num: int, kind: str) -> bytes | None:
     """Decode a base64 embedding blob from an export record.
 
@@ -3191,8 +3485,7 @@ def _decode_embedding(record: dict, tally: "_ImportTally", line_num: int, kind: 
     same question as "are these numbers" -- a whole number of float32s can be a vector
     of NaNs, and ``vector.pack_for_storage`` refuses exactly that on the store path. So
     the same file was accepted here and refused there: a restore wrote a non-finite
-    vector durably, where it scores against every query (the similarity floor is a ``<``
-    comparison, which a NaN does not fall below) and poisons the agent's threshold
+    vector durably, where it scores NaN against every query and poisons the agent's threshold
     calibration until an operator runs a repairing health check. The two write paths now
     give the same verdict on the same values.
 
@@ -3678,6 +3971,23 @@ class _ImportErrors(list):
 _EPISODE_KEY_PAGE = 500
 
 
+async def _agent_id_pages(db, sql: str, agent_id: str, page: int) -> list[list[int]]:
+    """The agent's ids that ``sql`` lists, in id order, cut into pages of ``page``.
+
+    bug-982: the merge's reads used to walk the primary key from the last id each page
+    returned, which reads every agent's rows, so a merge of a two-row source held the
+    write lock for as long as the whole table took. The ids come from an agent index
+    instead, and the caller fetches each page by id, with a unary plus on its agent term
+    so the planner stays on the primary key rather than reading the agent again for
+    each page. The sort is done here because an ORDER BY id would let the planner walk
+    the primary key again to save it. The list holds one id per row of the agent: the
+    merge's row bound caps the source, and the episode digest keeps an entry per row of
+    its agent in any case.
+    """
+    ids = sorted(row[0] for row in await db.execute_fetchall(sql, (agent_id,)))
+    return [ids[start : start + page] for start in range(0, len(ids), page)]
+
+
 class _EpisodeSummaryIndex:
     """Where an agent's stored episode summaries live, for the episode dedup gate.
 
@@ -3686,8 +3996,8 @@ class _EpisodeSummaryIndex:
     every episode in the (agent_id, project_id) bucket -- each row of a merge or a
     restore paid for everything stored before it, rows of the same run included, with
     the write lock held: quadratic in the bucket. Without a schema change, the bucket
-    is read once instead: the first probe for an agent walks its episodes in keyset
-    pages and keeps a 16-byte digest of each (project_id, channel, summary) mapped to
+    is read once instead: the first probe for an agent reads its episodes in pages by
+    id (bug-982) and keeps a 16-byte digest of each (project_id, channel, summary) mapped to
     the row id, and every later probe is a dictionary lookup. The summaries themselves
     are never kept, so what stays resident is a fixed few dozen bytes per episode,
     not the corpus.
@@ -3720,18 +4030,14 @@ class _EpisodeSummaryIndex:
         if keys is not None:
             return keys
         keys = {}
-        last_id = 0
-        while True:
-            # The unary plus walks the primary key from the last id, as the merge's
-            # source reads do; an agent index would sort the agent's rows per page.
+        # bug-982: by id, as the merge's source reads are, so the read follows this
+        # agent's episodes rather than every agent's.
+        for page in await _agent_id_pages(db, "SELECT id FROM episodes WHERE agent_id = ?", agent_id, _EPISODE_KEY_PAGE):
             rows = await db.execute_fetchall(
                 "SELECT id, project_id, channel, summary FROM episodes"
-                " WHERE +agent_id = ? AND id > ? ORDER BY id LIMIT ?",
-                (agent_id, last_id, _EPISODE_KEY_PAGE),
+                " WHERE +agent_id = ? AND id IN ({ph}) ORDER BY id".replace("{ph}", ",".join("?" * len(page))),
+                (agent_id, *page),
             )
-            if not rows:
-                break
-            last_id = rows[-1][0]
             for row_id, project_id, channel, summary in rows:
                 key = self._key(project_id, channel, summary)
                 if key is None:
@@ -4126,6 +4432,7 @@ async def _import_memory_record(db, record: dict, aid: str, tally: _ImportTally,
     last_recalled_at = _optional_text(record, "last_recalled_at")
     created_at = _optional_text(record, "created_at")
 
+    file_content = content
     content, truncated = sanitize_content_with_flag(content)
     if not content:
         tally.skipped_memories += 1
@@ -4183,7 +4490,7 @@ async def _import_memory_record(db, record: dict, aid: str, tally: _ImportTally,
         # bug-092: created_at and the recall stats ride along too — the
         # old INSERT re-stamped every restored row with import time and
         # zeroed its recall-frequency boost.
-        blob = _decode_embedding(record, tally, line_num, "memory")
+        blob = _restorable_embedding(record, tally, line_num, "memory", content, file_content)
         cur = await db.execute(
             "INSERT OR IGNORE INTO memories"
             " (agent_id, project_id, channel, msg_id, content, source, timestamp, metadata,"
@@ -4301,6 +4608,7 @@ async def _import_episode_record(db, record: dict, aid: str, tally: _ImportTally
     end_time = _optional_text(record, "end_time")
     created_at = _optional_text(record, "created_at")
 
+    file_summary = summary
     summary, truncated = sanitize_content_with_flag(summary)
     if not summary:
         tally.skipped_episodes += 1
@@ -4325,7 +4633,7 @@ async def _import_episode_record(db, record: dict, aid: str, tally: _ImportTally
         )
 
     if not tally.dry_run:
-        blob = _decode_embedding(record, tally, line_num, "episode")
+        blob = _restorable_embedding(record, tally, line_num, "episode", summary, file_summary)
         cur = await db.execute(
             "INSERT INTO episodes"
             " (agent_id, project_id, channel, summary, keywords, start_time, end_time, resolved,"
@@ -4575,6 +4883,10 @@ async def do_import_memories(
     input_path: str, target_agent_id: str = "", dry_run: bool = False, session_key: str = ""
 ) -> dict:
     """Import memories, episodes, and profiles from a JSONL file."""
+    # bug-1017: every restored row is written under the target, so it takes store's bound.
+    too_long = _key_field_too_long(target_agent_id=target_agent_id)
+    if too_long:
+        return error_response(too_long)
     input_path, error = _validate_import_preconditions(input_path, dry_run, session_key)
     if error is not None:
         return error
@@ -4814,22 +5126,15 @@ async def _merge_memory_rows(db, source_agent_id: str, target_agent_id: str, tal
     # 1024-dimension vectors: 5.23 MB in a single list, lock held. The peer bulk path in
     # this same file already pages, with a comment saying the corpus must not be
     # materialised.
-    #
-    # `+agent_id`: the unary plus keeps the planner from serving the agent term
-    # from an agent index, whose order is not id order -- it then sorted every row
-    # of the source agent to return each page, inside the transaction. Without the
-    # index the page walks the primary key from the last id it returned.
-    last_src_id = 0
-    while True:
+    for page in await _agent_id_pages(
+        db, "SELECT id FROM memories WHERE agent_id = ?", source_agent_id, _MERGE_READ_CHUNK
+    ):
         rows = await db.execute_fetchall(
             "SELECT id, project_id, msg_id, content, source, timestamp, metadata, channel, embedding, locked,"
             " created_at, recall_count, last_recalled_at, embedding_model"
-            " FROM memories WHERE +agent_id = ? AND id > ? ORDER BY id LIMIT ?",
-            (source_agent_id, last_src_id, _MERGE_READ_CHUNK),
+            " FROM memories WHERE +agent_id = ? AND id IN ({ph}) ORDER BY id".replace("{ph}", ",".join("?" * len(page))),
+            (source_agent_id, *page),
         )
-        if not rows:
-            return
-        last_src_id = rows[-1][0]
         await _merge_memory_page(db, rows, target_agent_id, tally)
 
 
@@ -4926,19 +5231,16 @@ async def _merge_episode_rows(db, source_agent_id: str, target_agent_id: str, ta
     # from MAX(created_at) — every memory the target already held then scores as
     # prior-session — and becomes the episode's own recall timestamp whenever
     # start_time is NULL (bug-213).
-    # bug-345: paged for the same reason as the memory pass, and with the same keyset
-    # (and the same unary plus, for the same plan).
-    last_src_id = 0
-    while True:
+    # bug-345: paged for the same reason as the memory pass, and in the same way.
+    for page in await _agent_id_pages(
+        db, "SELECT id FROM episodes WHERE agent_id = ?", source_agent_id, _MERGE_READ_CHUNK
+    ):
         rows = await db.execute_fetchall(
             "SELECT id, summary, keywords, start_time, end_time, resolved, project_id, channel, embedding,"
             " created_at, embedding_model"
-            " FROM episodes WHERE +agent_id = ? AND id > ? ORDER BY id LIMIT ?",
-            (source_agent_id, last_src_id, _MERGE_READ_CHUNK),
+            " FROM episodes WHERE +agent_id = ? AND id IN ({ph}) ORDER BY id".replace("{ph}", ",".join("?" * len(page))),
+            (source_agent_id, *page),
         )
-        if not rows:
-            return
-        last_src_id = rows[-1][0]
         await _merge_episode_page(db, rows, target_agent_id, tally)
 
 
@@ -5048,11 +5350,47 @@ async def _merge_profile_rows(db, source_agent_id: str, target_agent_id: str, ta
 
 # bug-345: the copy passes read the source in pages of this size instead of handing the
 # whole table back in one list. The bound is the export path's, so the two bulk paths in
-# this file agree. Keyset paging (``id > last`` + ORDER BY + LIMIT) rather than one open
-# cursor with fetchmany: the copy INSERTs into the same table it is reading, on the same
-# connection, and SQLite leaves the result of a cursor whose table is written under it
-# undefined. Each page is its own statement, so nothing is read through a mutation.
+# this file agree. Pages fetched by id rather than one open cursor with fetchmany: the
+# copy INSERTs into the same table it is reading, on the same connection, and SQLite
+# leaves the result of a cursor whose table is written under it undefined. Each page is
+# its own statement, so nothing is read through a mutation.
 _MERGE_READ_CHUNK = 500
+
+# bug-982: the most source rows one merge copies. The merge is one transaction and holds
+# the process-wide write lock while it reads the source (and, for the episode dedup, the
+# target's episodes), so their size is how long every other writer waits. A larger
+# source is refused before anything is copied; export_memories and import_memories move
+# it under the import's own size bound.
+MERGE_MAX_SOURCE_ROWS = 50_000
+
+# Every table the merge reads for the source. Each count stops one row past what is left
+# of the bound, so counting costs no more than the bound however large the source is.
+_MERGE_SOURCE_COUNT_SQL = (
+    "SELECT COUNT(*) FROM (SELECT 1 FROM memories WHERE agent_id = ? LIMIT ?)",
+    "SELECT COUNT(*) FROM (SELECT 1 FROM episodes WHERE agent_id = ? LIMIT ?)",
+    "SELECT COUNT(*) FROM (SELECT 1 FROM profiles WHERE agent_id = ? LIMIT ?)",
+    "SELECT COUNT(*) FROM (SELECT 1 FROM entities WHERE agent_id = ? LIMIT ?)",
+    "SELECT COUNT(*) FROM (SELECT 1 FROM entity_aliases a JOIN entities e ON e.id = a.entity_id"
+    " WHERE e.agent_id = ? LIMIT ?)",
+    "SELECT COUNT(*) FROM (SELECT 1 FROM entity_mentions m JOIN entities e ON e.id = m.entity_id"
+    " WHERE e.agent_id = ? LIMIT ?)",
+    "SELECT COUNT(*) FROM (SELECT 1 FROM relations WHERE agent_id = ? LIMIT ?)",
+    "SELECT COUNT(*) FROM (SELECT 1 FROM folders WHERE agent_id = ? LIMIT ?)",
+    "SELECT COUNT(*) FROM (SELECT 1 FROM folder_members m JOIN folders f ON f.id = m.folder_id"
+    " WHERE f.agent_id = ? LIMIT ?)",
+)
+
+
+async def _merge_source_over_bound(db, source_agent_id: str) -> bool:
+    """Whether the source holds more rows than one merge copies (bug-982)."""
+    left = MERGE_MAX_SOURCE_ROWS
+    for sql in _MERGE_SOURCE_COUNT_SQL:
+        rows = await db.execute_fetchall(sql, (source_agent_id, left + 1))
+        left -= rows[0][0]
+        if left < 0:
+            return True
+    return False
+
 
 # One statement stays well under SQLite's bound-variable ceiling (999 on older
 # builds) with the agent_id parameter riding along. The ids are BOUND into the
@@ -5153,6 +5491,10 @@ def _validate_merge_arguments(source_agent_id: str, target_agent_id: str, strate
         return error_response("source_agent_id is required")
     if not target_agent_id:
         return error_response("target_agent_id is required")
+    # bug-1017: every copied row is written under the target, so it takes store's bound.
+    too_long = _key_field_too_long(target_agent_id=target_agent_id)
+    if too_long:
+        return error_response(too_long)
     if source_agent_id == target_agent_id:
         return error_response("source_agent_id and target_agent_id must differ")
     if strategy != "skip":
@@ -5217,6 +5559,15 @@ async def do_merge_memories(
     # exit and auto-rolls-back on fault. dry_run does no writes → read seam.
     try:
         async with (connection() if dry_run else transaction()) as db:
+            # bug-982: counted inside the transaction, so what is copied is what was
+            # counted. A preview answers as the merge it previews would.
+            if await _merge_source_over_bound(db, source_agent_id):
+                return error_response(
+                    f"source agent '{source_agent_id}' holds more than {MERGE_MAX_SOURCE_ROWS} rows "
+                    "(records, profiles, declarations and folders); one merge copies at most that many "
+                    "in its single transaction. Nothing was merged. Move a larger agent with "
+                    "export_memories and import_memories."
+                )
             await _merge_memory_rows(db, source_agent_id, target_agent_id, tally)
             await _merge_episode_rows(db, source_agent_id, target_agent_id, tally)
             await _merge_profile_rows(db, source_agent_id, target_agent_id, tally)
@@ -5279,6 +5630,7 @@ async def do_merge_memories(
         if not any(left_at_source.values()):
             _purge_agent_calibration(source_agent_id)
             await _purge_agent_remote_namespace(source_agent_id)
+            recall_log.purge_agent(source_agent_id)  # bug-913
         else:
             # bug-346: the source is still live, so the namespace must stay -- but the
             # rows this move took out of it must not. The purge above is the teardown

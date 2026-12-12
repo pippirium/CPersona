@@ -149,7 +149,8 @@ async def test_a_folder_draws_every_memory_by_default(db):
     conn = _open()
     out = graph.folder(conn)
     conn.close()
-    assert out["total"] == 5 and out["shown"] == 5 and out["max_nodes"] is None
+    # bug-968: the default bounds the view (to thousands); a folder under it is whole.
+    assert out["total"] == 5 and out["shown"] == 5 and out["max_nodes"] == graph.MAX_NODES >= 1_000
     assert {n["mem"] for n in out["nodes"] if n["kind"] == "memory"} == set(ids)
 
 
@@ -253,6 +254,100 @@ async def test_reading_in_chunks_gives_the_same_walk_as_holding(db, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_around_settles_a_tie_by_the_lower_id_however_the_rows_are_chunked(db, monkeypatch):
+    # bug-929: twenty memories share one vector at cosine 0.9 to the centre, so all of
+    # them tie for its K places. The K lowest ids win whether the vectors are held in
+    # one block or read a few rows at a time; picking the top of each chunk by
+    # partition let through whichever tied rows the partition happened to leave.
+    centre = await _add(db, "centre", _vec(1, 0, 0, 0), _ts(0))
+    tied = [
+        await _add(db, f"tied {i}", _vec(0.9, math.sqrt(1 - 0.81), 0, 0), _ts(1))
+        for i in range(20)
+    ]
+    want = {centre: 0, **{i: 1 for i in tied[: graph.K]}}
+    held_bytes = graph.CACHE_MAX_BYTES
+
+    def ask():
+        conn = _open()
+        try:
+            graph.clear_cache()
+            monkeypatch.setattr(graph, "CACHE_MAX_BYTES", held_bytes)
+            answers = {"held": graph.around(conn, database.DB_PATH, centre, hops=1)}
+            monkeypatch.setattr(graph, "CACHE_MAX_BYTES", 0)
+            for chunk in (3, 5, 10, 4096):
+                graph.clear_cache()
+                monkeypatch.setattr(graph, "SCAN_CHUNK", chunk)
+                answers[chunk] = graph.around(conn, database.DB_PATH, centre, hops=1)
+        finally:
+            conn.close()
+            graph.clear_cache()
+        return answers
+
+    answers = ask()
+    assert {k: _reached(v) for k, v in answers.items()} == {k: want for k in answers}
+    assert all(_similar(v) == {(centre, i) for i in tied[: graph.K]} for v in answers.values())
+
+    # numpy does not specify which of the tied elements a partition puts before
+    # the cut, and the choice differs between builds: one returned the lowest ids
+    # here and another did not. So ask again with partitions that are valid but
+    # put the highest index first among equals. An answer that leaned on the
+    # partition's own tie order changes; one that admits every row as similar as
+    # the cut and then sorts by id does not.
+    real_argpartition, real_partition = np.argpartition, np.partition
+
+    def highest_index_first(a, kth):
+        a = np.asarray(a)
+        return np.lexsort((-np.arange(a.shape[-1]), a))
+
+    monkeypatch.setattr(np, "argpartition", lambda a, kth, *args, **kwargs: highest_index_first(a, kth))
+    monkeypatch.setattr(np, "partition", lambda a, kth, *args, **kwargs: np.asarray(a)[highest_index_first(a, kth)])
+    adverse = ask()
+    monkeypatch.setattr(np, "argpartition", real_argpartition)
+    monkeypatch.setattr(np, "partition", real_partition)
+    assert {k: _reached(v) for k, v in adverse.items()} == {k: want for k in adverse}
+    assert all(_similar(v) == {(centre, i) for i in tied[: graph.K]} for v in adverse.values())
+
+
+@pytest.mark.asyncio
+async def test_around_settles_a_tie_by_the_lower_id_whatever_order_the_rows_arrive_in(db, monkeypatch):
+    # The held vectors come from a SELECT with no ORDER BY, and the chunked read is
+    # ordered by id only because its query says so. Twenty memories tie for the
+    # centre's K places; whatever order their rows reach the neighbour search in,
+    # the K lowest ids must win. A search that settled the tie by arrival order
+    # (a stable sort on the score alone) gives the same answer only while rows
+    # happen to arrive by ascending id.
+    centre = await _add(db, "centre", _vec(1, 0, 0, 0), _ts(0))
+    tied = [
+        await _add(db, f"tied {i}", _vec(0.9, math.sqrt(1 - 0.81), 0, 0), _ts(1))
+        for i in range(20)
+    ]
+    want = {centre: 0, **{i: 1 for i in tied[: graph.K]}}
+    held_bytes = graph.CACHE_MAX_BYTES
+    real_chunks = graph._chunks
+
+    def reversed_chunks(conn, db_path, width):
+        # Highest ids first, inside each chunk and across chunks.
+        got = list(real_chunks(conn, db_path, width))
+        for ids, vecs in reversed(got):
+            yield ids[::-1], vecs[::-1]
+
+    monkeypatch.setattr(graph, "_chunks", reversed_chunks)
+    conn = _open()
+    try:
+        answers = {}
+        for label, cap, chunk in (("held", held_bytes, graph.SCAN_CHUNK), ("chunks of 5", 0, 5), ("one chunk", 0, 4096)):
+            graph.clear_cache()
+            monkeypatch.setattr(graph, "CACHE_MAX_BYTES", cap)
+            monkeypatch.setattr(graph, "SCAN_CHUNK", chunk)
+            answers[label] = graph.around(conn, database.DB_PATH, centre, hops=1)
+    finally:
+        conn.close()
+        graph.clear_cache()
+    assert {k: _reached(v) for k, v in answers.items()} == {k: want for k in answers}
+    assert all(_similar(v) == {(centre, i) for i in tied[: graph.K]} for v in answers.values())
+
+
+@pytest.mark.asyncio
 async def test_around_a_memory_without_a_vector_is_just_that_memory(db):
     await _arc(db)
     lone = await _add(db, "never embedded", None, _ts(20))
@@ -342,15 +437,194 @@ def _get(server, path, token="tok"):
     return out
 
 
+def _vectors_sent(body, raw_vectors):
+    """Every place in a JSON body that carries one of these stored vectors, in any form."""
+    import base64
+
+    vecs = [np.frombuffer(v, dtype=np.float32) for v in raw_vectors]
+    texts = set()
+    for v in raw_vectors:
+        texts |= {v.hex(), base64.b64encode(v).decode(), base64.urlsafe_b64encode(v).decode()}
+    found = []
+
+    def walk(x, where):
+        if isinstance(x, dict):
+            for k, val in x.items():
+                walk(val, f"{where}.{k}")
+        elif isinstance(x, list):
+            nums = [n for n in x if isinstance(n, (int, float)) and not isinstance(n, bool)]
+            if x and len(nums) == len(x) and any(
+                len(x) == len(v) and np.allclose(x, v, atol=1e-2) for v in vecs
+            ):
+                found.append(where)
+            for i, val in enumerate(x):
+                walk(val, f"{where}[{i}]")
+        elif isinstance(x, str) and any(t in x for t in texts):
+            found.append(where)
+
+    walk(json.loads(body), "")
+    return found
+
+
 @pytest.mark.asyncio
 async def test_the_endpoint_needs_the_token_and_never_sends_a_vector(db, served):
-    a = (await _five(db))[0]
+    ids = await _five(db)
+    a = ids[0]
+    raw = [
+        r[0]
+        for r in await (
+            await db.execute(
+                f"SELECT embedding FROM memories WHERE id IN ({','.join('?' * len(ids))})", ids
+            )
+        ).fetchall()
+    ]
+    assert len(raw) == 5
     assert _get(served, "/api/graph", token=None)[0] == 401
     status, body = _get(served, "/api/graph")
     folder = json.loads(body)
     assert status == 200 and folder["view"] == "folder" and folder["shown"] == 5
+    # The folder view is the one that reads the embedding column to find the lines, so
+    # it is where a memory's vector could leak onto a point or a line of the answer.
+    assert b"embedding" not in body
+    assert _vectors_sent(body, raw) == []
     status, body = _get(served, f"/api/graph?around={a}&hops=1")
     assert status == 200 and json.loads(body)["center"] == a
     assert b"embedding" not in body
+    assert _vectors_sent(body, raw) == []
     assert _get(served, "/api/graph?around=999999")[0] == 404
     assert _get(served, "/api/graph?around=x")[0] == 400
+
+
+# ---- The kept picture of a folder's network
+
+def _network(scope=None):
+    code, out = web.answer(database.DB_PATH, "/api/graph", {"path": "[]", "month": ""}, "t.db", scope)
+    assert code == 200, out
+    return out
+
+
+def _memory_ids(out):
+    return {n["id"] for n in out["nodes"] if n.get("kind") == "memory"}
+
+
+def _settled(timeout=10.0):
+    """Wait for background refreshes to finish."""
+    import time
+
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        with graph._pictures_lock:
+            if not graph._refreshing:
+                return
+        time.sleep(0.01)
+    raise AssertionError("the background refresh did not finish")
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_store_is_answered_from_the_kept_picture(db, monkeypatch):
+    await _add(db, "one", _at(0), _ts(0))
+    await _add(db, "two", _at(10), _ts(1))
+    computed = []
+    real = graph.folder
+    monkeypatch.setattr(graph, "folder", lambda *a, **k: computed.append(1) or real(*a, **k))
+    first = _network()
+    assert _network() is first and _network() is first
+    assert len(computed) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_changed_store_answers_at_once_and_shows_the_change_next(db):
+    a = await _add(db, "one", _at(0), _ts(0))
+    assert _memory_ids(_network()) == {f"m:{a}"}
+    b = await _add(db, "two", _at(10), _ts(1))
+    # At once: the kept picture, while the new one is computed behind it.
+    assert _memory_ids(_network()) == {f"m:{a}"}
+    _settled()
+    assert _memory_ids(_network()) == {f"m:{a}", f"m:{b}"}
+
+
+@pytest.mark.asyncio
+async def test_a_declared_line_added_later_is_seen_too(db):
+    a = await _add(db, "one", _at(0), _ts(0))
+    b = await _add(db, "two", _at(90), _ts(1))
+    before = _network()
+    await db.execute(
+        "INSERT INTO relations (agent_id, subject_kind, subject_id, predicate, object_kind, object_id, declared_by, declared_at) "
+        "VALUES ('a', 'mem', ?, 'cites', 'mem', ?, 'a', 'x')",
+        (a, b),
+    )
+    await db.commit()
+    _network()
+    _settled()
+    assert len(_network()["links"]) > len(before["links"])
+
+
+@pytest.mark.asyncio
+async def test_a_kept_picture_is_never_shown_to_another_viewer(db):
+    from cpersona import acl
+    from cpersona.dashboard.scope import Scope
+
+    a = await _add(db, "alpha", _at(0), _ts(0), agent="a")
+    b = await _add(db, "bravo", _at(5), _ts(1), agent="b")
+    wide = _network(Scope({"*": acl.PERM_READ}))
+    assert _memory_ids(wide) == {f"m:{a}", f"m:{b}"}
+    narrow = _network(Scope({"a": acl.PERM_READ}))
+    assert _memory_ids(narrow) == {f"m:{a}"} and "bravo" not in json.dumps(narrow)
+
+
+@pytest.mark.asyncio
+async def test_an_old_picture_is_computed_again(db, monkeypatch):
+    import time
+
+    a = await _add(db, "one", _at(0), _ts(0))
+    _network()
+    # A record changed in place keeps the signature: only age brings it back.
+    await db.execute("UPDATE memories SET agent_id = 'renamed' WHERE id = ?", (a,))
+    await db.commit()
+    assert "renamed" not in json.dumps(_network())
+    now = time.monotonic()
+    monkeypatch.setattr(graph.time, "monotonic", lambda: now + graph.PICTURE_SECONDS + 1)
+    _network()
+    _settled()
+    assert "renamed" in json.dumps(_network())
+
+
+@pytest.mark.asyncio
+async def test_the_pictures_kept_are_bounded(db, monkeypatch):
+    await _add(db, "one", _at(0), _ts(0))
+    monkeypatch.setattr(graph, "PICTURE_MAX", 2)
+    for month in ("2026-08", "2026-09", "2026-10"):
+        web.answer(database.DB_PATH, "/api/graph", {"path": "[]", "month": month}, "t.db")
+    assert len(graph._pictures) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_picture_computed_in_the_background_stays_in_the_viewers_reach(db):
+    from cpersona import acl
+    from cpersona.dashboard.scope import Scope
+
+    only_a = Scope({"a": acl.PERM_READ})
+    a = await _add(db, "alpha", _at(0), _ts(0), agent="a")
+    _network(only_a)
+    a2 = await _add(db, "alpha two", _at(3), _ts(1), agent="a")
+    await _add(db, "bravo", _at(5), _ts(2), agent="b")
+    _network(only_a)
+    _settled()
+    out = _network(only_a)
+    assert _memory_ids(out) == {f"m:{a}", f"m:{a2}"} and "bravo" not in json.dumps(out)
+
+
+@pytest.mark.asyncio
+async def test_the_overview_starts_the_network_for_that_viewer(db, monkeypatch):
+    from cpersona import acl
+    from cpersona.dashboard.scope import Scope
+
+    a = await _add(db, "alpha", _at(0), _ts(0), agent="a")
+    await _add(db, "bravo", _at(5), _ts(1), agent="b")
+    only_a = Scope({"a": acl.PERM_READ})
+    assert web.answer(database.DB_PATH, "/api/overview", {}, "t.db", only_a)[0] == 200
+    _settled()
+    computed = []
+    monkeypatch.setattr(graph, "folder", lambda *a, **k: computed.append(1))
+    out = _network(only_a)  # ready: nothing is computed while the request waits
+    assert computed == [] and _memory_ids(out) == {f"m:{a}"}

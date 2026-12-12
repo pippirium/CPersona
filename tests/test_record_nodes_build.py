@@ -50,6 +50,10 @@ def test_a_decimal_point_is_not_a_sentence_end():
     text = "value 3.14159 and more words here"
     # "3." is followed by a digit: the whitespace class decides, at the last space <= 20.
     assert choose_cut(text, 20) == 18
+    # At 20 a cut after "3." (8) is under half the window and would be passed over
+    # anyway. At 12 it is not: reading the point as a sentence end cuts at 8 instead of
+    # at the space after "value".
+    assert choose_cut(text, 12) == 6
 
 
 def test_a_half_width_mark_at_the_window_is_not_a_sentence_end_when_text_continues():
@@ -352,13 +356,52 @@ async def test_a_text_changed_during_the_build_discards_the_stale_nodes(windowed
 
 
 @pytest.mark.asyncio
-async def test_a_second_build_finds_the_nodes_current(windowed):
+async def test_a_second_build_finds_the_nodes_current(windowed, monkeypatch):
     async with _TempDB() as tmp:
         mem = (await memory_handlers.do_store(AGENT, {"content": LONG}))["id"]
         await tmp.drain()
         first = await tmp.nodes_of("mem", mem)
+        # Mark the stored vectors. A current set reads the same either way, so only
+        # this mark shows whether the rows were written again.
+        db = await database.get_db()
+        await db.execute(
+            "UPDATE record_nodes SET embedding = zeroblob(length(embedding)) WHERE parent_kind = 'mem' AND parent_id = ?",
+            (mem,),
+        )
+        await db.commit()
+        marked = await db.execute_fetchall(
+            "SELECT node_index, embedding FROM record_nodes WHERE parent_kind = ? AND parent_id = ? ORDER BY node_index",
+            ("mem", mem),
+        )
+        calls = {"embed": 0, "count_tokens": 0}
+        real_embed, real_count = windowed.embed, windowed.count_tokens
+
+        async def counting_embed(texts):
+            calls["embed"] += 1
+            return await real_embed(texts)
+
+        async def counting_count_tokens(texts):
+            calls["count_tokens"] += 1
+            return await real_count(texts)
+
+        monkeypatch.setattr(windowed, "embed", counting_embed)
+        monkeypatch.setattr(windowed, "count_tokens", counting_count_tokens)
+
         assert await nodes.build_nodes({"kind": "mem", "id": mem}) == "nodes already current"
         assert await tmp.nodes_of("mem", mem) == first
+        # A build that divides and embeds the record again before reporting it current
+        # pays for a token report and an embedding request per node batch, and still
+        # returns the same message and the same spans.
+        assert calls == {"embed": 0, "count_tokens": 0}
+        # A build that rewrites the set puts fresh vectors over the marked ones.
+        assert (
+            await db.execute_fetchall(
+                "SELECT node_index, embedding FROM record_nodes WHERE parent_kind = ? AND parent_id = ? "
+                "ORDER BY node_index",
+                ("mem", mem),
+            )
+            == marked
+        )
 
 
 # bug-471: the builder, the missing_nodes check and the reader each decided whether
@@ -448,8 +491,26 @@ async def test_a_failed_token_report_during_the_build_is_retried_not_written(win
         mem = (await memory_handlers.do_store(AGENT, {"content": LONG}))["id"]
         windowed.token_window = None
         monkeypatch.setattr(tasks, "TASK_RETRY_DELAY", 0)
+        attempts = []
+        real_build = nodes.build_nodes
+
+        async def build_and_record(payload):
+            try:
+                outcome = await real_build(payload)
+            except Exception as e:
+                attempts.append(type(e))
+                raise
+            attempts.append(outcome)
+            return outcome
+
+        monkeypatch.setattr(nodes, "build_nodes", build_and_record)
         await tmp.drain()
         assert await tmp.nodes_of("mem", mem) == []
+        # The build has to raise for the queue to retry it: a build that returned an
+        # outcome instead would be logged as completed and deleted after one attempt,
+        # with the record left without nodes and nothing left to build them.
+        assert attempts == [nodes.TokensUnknown] * tasks.TASK_MAX_RETRIES
+        assert all(task_type != nodes.TASK_TYPE for task_type, _ in await tmp.pending())
 
 
 @pytest.mark.asyncio

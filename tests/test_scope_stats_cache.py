@@ -13,7 +13,8 @@ Three mechanisms are pinned separately, because they fail in different direction
 - the write generation, which invalidates EXACTLY on a write this process makes;
 - the ``scope_stats_neutral`` exemption at the recall-count bump, without which the
   confidence-on path invalidates on every recall the entry it just filled — the
-  configuration the cache exists for;
+  configuration the cache exists for — and at the task queue's own commits, which a
+  store's background work makes after the store has returned;
 - the TTL, which is the only thing bounding staleness from a writer this process
   cannot see. Its documented cost (a stale value IS served inside the window) is
   asserted here rather than described, so nobody has to take the docstring's word.
@@ -21,13 +22,14 @@ Three mechanisms are pinned separately, because they fail in different direction
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 
 import aiosqlite
 import pytest
 import pytest_asyncio
 
-from cpersona import database, memory_handlers, scope_stats, session
+from cpersona import admin_handlers, database, memory_handlers, nodes, scope_stats, session, tasks
 from cpersona.database import connection, get_db
 
 AGENT = "agent.scope-stats"
@@ -369,6 +371,140 @@ async def test_the_disabled_cache_reads_the_aggregates_every_time(
             assert _matching(sql_spy, prefix), (
                 f"recall {attempt} answered `{prefix}` from a cache that is switched off"
             )
+
+
+_WRITE_VERBS = {
+    sqlite3.SQLITE_INSERT: "INSERT",
+    sqlite3.SQLITE_DELETE: "DELETE",
+    sqlite3.SQLITE_UPDATE: "UPDATE",
+}
+
+
+@contextlib.asynccontextmanager
+async def _writes_recorded():
+    """Every ``(verb, table, column)`` the write connection writes, trigger bodies included.
+
+    SQLite asks the authorizer as each statement is compiled, and installing one makes
+    the connection recompile its cached statements, so a statement the seam already ran
+    before this block opened is still seen. ``column`` is None for INSERT and DELETE.
+    """
+    db = await get_db()
+    seen: set[tuple[str, str, str | None]] = set()
+
+    def record(action, table, column, _schema, _trigger):
+        if action in _WRITE_VERBS:
+            seen.add((_WRITE_VERBS[action], table, column))
+        return sqlite3.SQLITE_OK
+
+    await db.set_authorizer(record)
+    try:
+        yield seen
+    finally:
+        await db.set_authorizer(None)
+
+
+def _moves_the_cache(write: tuple[str, str, str | None]) -> bool:
+    """Whether a write can change what scope_stats caches.
+
+    The counts move when a ``memories`` or ``episodes`` row is added, removed or moved
+    to another scope; the span moves when a memory's ``timestamp`` does.
+    """
+    verb, table, column = write
+    if table not in ("memories", "episodes"):
+        return False
+    if verb != "UPDATE":
+        return True
+    return column in ("agent_id", "project_id", "channel") or (
+        table == "memories" and column == "timestamp"
+    )
+
+
+@pytest.mark.asyncio
+async def test_queue_bookkeeping_keeps_the_entry_and_a_store_still_drops_it(
+    clean_db, monkeypatch, fake_clock, sql_spy
+):
+    """A queue commit adds, moves or removes a ``pending_memory_tasks`` row and nothing
+    else, so the pool counts it leaves behind are the ones the cache holds.
+
+    Every store with block building on enqueues its build, and the drain later deletes
+    the row: commits that land after the store returned, often after the next recall
+    filled the entry. Without the exemption each of them made the following recall
+    re-count both tables. The drain below runs the enqueue, the retry, the move to
+    the tail and the delete: a build that keeps failing with other work waiting is
+    moved once, retried in place once, then discarded.
+    """
+    await _seed(count=3)
+    scope_stats.clear()
+    monkeypatch.setattr(tasks, "TASK_MAX_RETRIES", 3)
+    monkeypatch.setattr(tasks, "TASK_RETRY_DELAY", 0)
+
+    async def failing_build(payload):
+        raise RuntimeError("embedding backend unreachable")
+
+    monkeypatch.setattr(nodes, "build_nodes", failing_build)
+    queue = tasks.MemoryTaskQueue()
+    queue._running = True
+
+    async with connection() as db:
+        assert await scope_stats.get_pool_counts(db, AGENT) == (3, 0)
+
+    async with _writes_recorded() as writes:
+        await queue.enqueue(nodes.TASK_TYPE, AGENT, {"kind": "mem", "id": 1})
+        await queue.enqueue("retired_task_type", AGENT, {})
+        await queue._drain(admin_handlers, memory_handlers, nodes)
+
+    assert (await clean_db.execute_fetchall("SELECT COUNT(*) FROM pending_memory_tasks"))[0][0] == 0
+    assert {(verb, table) for verb, table, _ in writes} == {
+        ("INSERT", "pending_memory_tasks"),
+        ("UPDATE", "pending_memory_tasks"),
+        ("DELETE", "pending_memory_tasks"),
+    }, f"the drain was meant to enqueue, retry, move and delete, and only that: {writes}"
+
+    sql_spy.clear()
+    async with connection() as db:
+        assert await scope_stats.get_pool_counts(db, AGENT) == (3, 0)
+    assert _matching(sql_spy, *_COUNTS) == [], (
+        "only queue rows were written, so the counts must come from the cache"
+    )
+
+    async with _writes_recorded() as writes:
+        await memory_handlers.do_store(AGENT, {"content": "one more rollback note"})
+    assert any(_moves_the_cache(w) for w in writes), f"a store must register as a counted write: {writes}"
+    sql_spy.clear()
+    async with connection() as db:
+        assert await scope_stats.get_pool_counts(db, AGENT) == (4, 0)
+    assert _matching(sql_spy, *_COUNTS), "a stored row must drop the entry"
+
+
+@pytest.mark.asyncio
+async def test_an_episode_the_queue_inserts_drops_the_entry(clean_db, monkeypatch, fake_clock, sql_spy):
+    """The archive task deletes its queue row and inserts the episode in one commit.
+
+    That commit moves the episode count, so it stays out of the exemption the queue's
+    bookkeeping has. The prepare half is given a summary because the queue passes an
+    empty one; the insert and the commit are the drain's own.
+    """
+    await _seed(count=3)
+    scope_stats.clear()
+    real_prepare = memory_handlers._prepare_episode_row
+
+    async def prepare(agent_id, history, summary=""):
+        return await real_prepare(agent_id, history, summary="a queued rollback episode")
+
+    monkeypatch.setattr(memory_handlers, "_prepare_episode_row", prepare)
+    queue = tasks.MemoryTaskQueue()
+    queue._running = True
+
+    async with connection() as db:
+        assert await scope_stats.get_pool_counts(db, AGENT) == (3, 0)
+
+    await queue.enqueue("archive_episode", AGENT, [{"role": "user", "content": "roll it back"}])
+    await queue._drain(admin_handlers, memory_handlers, nodes)
+
+    sql_spy.clear()
+    async with connection() as db:
+        assert await scope_stats.get_pool_counts(db, AGENT) == (3, 1)
+    assert _matching(sql_spy, *_COUNTS), "an inserted episode must drop the entry"
 
 
 # ---------------------------------------------------------------------------

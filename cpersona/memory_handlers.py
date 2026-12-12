@@ -4856,7 +4856,8 @@ async def do_archive_episode(
     # do_store refuses with result:'rejected'. Refusing here (rather than letting
     # _prepare_episode_row raise) keeps the bug-006 response shape: the drain in
     # tasks.py still depends on that ValueError, so the guard lives in both.
-    if not (_sanitize_content(summary) if isinstance(summary, str) else ""):
+    stored_summary = _sanitize_content(summary) if isinstance(summary, str) else ""
+    if not stored_summary:
         # No server-side synthesis exists to fill this in, so an empty summary
         # cannot produce a stored episode. Return an explicit failure rather
         # than {ok:true, episode_id:None}, which read as success while writing
@@ -4923,6 +4924,13 @@ async def do_archive_episode(
                 ),
             }
 
+    # Overflow tree (§3), asked alongside the embedding as do_store asks it, so the
+    # archive waits for the slower of the two requests instead of their sum.
+    # stored_summary is what _prepare_episode_row writes as row[2] (the same
+    # sanitize), so the nodes span the text that lands. The probe never raises, so
+    # a result nobody collects (a raise out of the insert) leaves nothing to log.
+    window_probe = asyncio.ensure_future(nodes.runs_past_window(stored_summary)) if nodes.building_enabled() else None
+
     row = await _prepare_episode_row(
         agent_id, history, summary, keywords, resolved, project_id, channel
     )
@@ -4941,9 +4949,7 @@ async def do_archive_episode(
     result = {"ok": True, "episode_id": episode_id}
     if future_timestamp and future_mode == "warn":
         result["timestamp_ahead_of_clock"] = future_timestamp
-    # Overflow tree (§3). Measured on row[2] for the same reason as the index push:
-    # the stored summary is the text the nodes will span.
-    if await nodes.runs_past_window(row[2]):
+    if window_probe is not None and await window_probe:
         queued = await nodes.queue_build("ep", episode_id, agent_id, key)
         if queued:
             result["nodes"] = queued

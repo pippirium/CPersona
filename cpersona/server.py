@@ -36,8 +36,9 @@ from typing import NamedTuple
 from urllib.parse import urlparse
 
 import jsonschema
+from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import ListToolsRequest, ServerResult, ToolAnnotations
+from mcp.types import CallToolResult, ListToolsRequest, ServerResult, TextContent, ToolAnnotations
 from pydantic import AnyHttpUrl, ValidationError
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
@@ -903,7 +904,77 @@ def server_instructions(operator_summary: str | None) -> str:
     return f"{SERVER_INSTRUCTIONS}\n\n{operator_summary}"
 
 
-registry = ToolRegistry(
+# jsonschema.validate checks the schema itself against the meta-schema before it
+# checks the arguments, and that check was 2.55 ms of the 2.60 ms a store call spent
+# on validation. Each schema is checked and compiled once here instead, for the MCP
+# boundary, the batch route and the gateways alike. Keyed by id(): an entry holds its
+# schema, so the id is not reused while the entry lives. The tool and operation
+# schemas are a fixed set built at import; the cap bounds a caller that passes a
+# fresh schema per call.
+_SCHEMA_VALIDATORS: dict[int, jsonschema.protocols.Validator] = {}
+_SCHEMA_VALIDATORS_MAX = 256
+
+
+def _schema_refusal(schema: dict, instance) -> str | None:
+    """Why ``schema`` refuses ``instance``, or None when it takes it.
+
+    The message jsonschema.validate would raise, from a validator compiled once per schema.
+    """
+    validator = _SCHEMA_VALIDATORS.get(id(schema))
+    if validator is None:
+        cls = jsonschema.validators.validator_for(schema)
+        cls.check_schema(schema)
+        validator = cls(schema)
+        if len(_SCHEMA_VALIDATORS) >= _SCHEMA_VALIDATORS_MAX:
+            del _SCHEMA_VALIDATORS[next(iter(_SCHEMA_VALIDATORS))]
+        _SCHEMA_VALIDATORS[id(schema)] = validator
+    error = jsonschema.exceptions.best_match(validator.iter_errors(instance))
+    return None if error is None else error.message
+
+
+class _SchemaCheckedServer(Server):
+    """The SDK server, checking a call's arguments through _schema_refusal.
+
+    The dispatch is registered with the SDK's own check off, and makes the same check
+    against the same definition (the SDK fills its tool cache before it dispatches),
+    answering a refusal exactly as the SDK does.
+    """
+
+    def call_tool(self, *, validate_input: bool = True):
+        register = super().call_tool(validate_input=False)
+        if not validate_input:
+            return register
+
+        def decorator(dispatch):
+            async def checked(name: str, arguments: dict):
+                tool = self._tool_cache.get(name)
+                refusal = None if tool is None else _schema_refusal(tool.inputSchema, arguments)
+                if refusal is not None:
+                    return CallToolResult(
+                        content=[TextContent(type="text", text=f"Input validation error: {refusal}")], isError=True
+                    )
+                return await dispatch(name, arguments)
+
+            register(checked)
+            return dispatch
+
+        return decorator
+
+
+class _Registry(ToolRegistry):
+    """ToolRegistry over a _SchemaCheckedServer.
+
+    The vendored registry builds its SDK server and binds the dispatch to it in
+    __init__; _bind is the one point between the two, and the vendored tree stays as
+    synced.
+    """
+
+    def _bind(self):
+        self.server.__class__ = _SchemaCheckedServer
+        super()._bind()
+
+
+registry = _Registry(
     "cloto-mcp-cpersona", instructions=server_instructions(operating_context.instructions_text())
 )
 
@@ -3590,10 +3661,9 @@ def _gateway_handler(gateway: str):
                 return error_response(
                     f"{operation.name} does not take {', '.join(strangers)}; nothing was run", **_described(operation)
                 )
-        try:
-            jsonschema.validate(instance=call, schema=operation.schema)
-        except jsonschema.ValidationError as invalid:
-            return error_response(f"{operation.name} does not take these arguments: {invalid.message}", **_described(operation))
+        refusal = _schema_refusal(operation.schema, call)
+        if refusal is not None:
+            return error_response(f"{operation.name} does not take these arguments: {refusal}", **_described(operation))
         if operation.sets:
             call[operation.sets[0]] = operation.sets[1]
         # The operation's own handler, as the guards below leave it: the call is
@@ -3609,11 +3679,7 @@ def _tool_schema_refusal(name: str, arguments: dict) -> str | None:
     The MCP layer makes this check before it dispatches a call; a caller that
     reaches a handler another way makes it here.
     """
-    try:
-        jsonschema.validate(instance=arguments, schema=_TOOLS_BY_NAME[name].inputSchema)
-    except jsonschema.ValidationError as invalid:
-        return invalid.message
-    return None
+    return _schema_refusal(_TOOLS_BY_NAME[name].inputSchema, arguments)
 
 
 async def _tool_call(name: str, arguments: dict) -> dict:

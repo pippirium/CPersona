@@ -29,7 +29,7 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
-from cpersona import admin_handlers, database, memory_handlers, nodes, scope_stats, session, tasks
+from cpersona import admin_handlers, config, database, memory_handlers, nodes, scope_stats, session, tasks
 from cpersona.database import connection, get_db
 
 AGENT = "agent.scope-stats"
@@ -474,6 +474,52 @@ async def test_queue_bookkeeping_keeps_the_entry_and_a_store_still_drops_it(
     async with connection() as db:
         assert await scope_stats.get_pool_counts(db, AGENT) == (4, 0)
     assert _matching(sql_spy, *_COUNTS), "a stored row must drop the entry"
+
+
+@pytest.mark.asyncio
+async def test_a_block_and_node_build_on_the_queue_keeps_the_entry(
+    clean_db, monkeypatch, fake_clock, sql_spy, fake_embedding_client
+):
+    """A build replaces a record's derived nodes and blocks and leaves the record alone.
+
+    Building is on by default, so a long store queues both builds and the drain
+    commits each one after the store returned. Without the exemption each build made
+    the following recall re-count both tables. The block index file is off here: a
+    due rebuild prunes the block change log in a commit of its own, which this claim
+    does not cover.
+    """
+    monkeypatch.setattr(config, "BLOCK_BUILD_ENABLED", True)
+    monkeypatch.setattr(config, "BLOCK_INDEX_ENABLED", False)
+    fake_embedding_client.token_window = 24
+    queue = tasks.MemoryTaskQueue()
+    queue._running = True
+    monkeypatch.setattr(tasks, "_task_queue", queue)
+    await _seed(count=3)
+    long_text = " ".join(
+        f"Sentence number {i} talks about rollback {i % 7} and goes on for a while." for i in range(40)
+    )
+    stored = await memory_handlers.do_store(AGENT, {"content": long_text})
+    assert stored["nodes"] == {"status": "queued"} and stored["blocks"] == {"status": "queued"}, stored
+    scope_stats.clear()
+
+    async with connection() as db:
+        assert await scope_stats.get_pool_counts(db, AGENT) == (4, 0)
+
+    async with _writes_recorded() as writes:
+        await queue._drain(admin_handlers, memory_handlers, nodes)
+
+    tables = {table for _, table, _ in writes}
+    assert {"record_nodes", "record_blocks", "record_block_vectors"} <= tables, (
+        f"the premise is a drain that built both sets: {sorted(tables)}"
+    )
+    assert not [w for w in writes if _moves_the_cache(w)], sorted(writes)
+
+    sql_spy.clear()
+    async with connection() as db:
+        assert await scope_stats.get_pool_counts(db, AGENT) == (4, 0)
+    assert _matching(sql_spy, *_COUNTS) == [], (
+        "only derived rows and queue rows were written, so the counts must come from the cache"
+    )
 
 
 @pytest.mark.asyncio

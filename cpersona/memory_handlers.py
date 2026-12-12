@@ -4931,21 +4931,33 @@ async def do_archive_episode(
     # a result nobody collects (a raise out of the insert) leaves nothing to log.
     window_probe = asyncio.ensure_future(nodes.runs_past_window(stored_summary)) if nodes.building_enabled() else None
 
-    row = await _prepare_episode_row(
-        agent_id, history, summary, keywords, resolved, project_id, channel
-    )
+    try:
+        row = await _prepare_episode_row(
+            agent_id, history, summary, keywords, resolved, project_id, channel
+        )
 
-    # bug-042/043: transaction() serialises INSERT+commit behind the shared write
-    # lock so the background queue drain's episode commit cannot flush — or be
-    # flushed by — a concurrent import/merge's partial transaction on the shared
-    # connection.
-    async with transaction() as db:
-        episode_id = await _insert_episode_row(db, row)
-    # row[2] is the stored (capped) summary — index the text that actually landed,
-    # not the caller's original, so the remote vector and the row agree (C12).
-    await vector.remote_index_upsert(
-        agent_id, [{"id": f"ep:{episode_id}", "text": row[2]}]
-    )
+        # bug-042/043: transaction() serialises INSERT+commit behind the shared write
+        # lock so the background queue drain's episode commit cannot flush — or be
+        # flushed by — a concurrent import/merge's partial transaction on the shared
+        # connection.
+        async with transaction() as db:
+            episode_id = await _insert_episode_row(db, row)
+        # row[2] is the stored (capped) summary — index the text that actually landed,
+        # not the caller's original, so the remote vector and the row agree (C12).
+        await vector.remote_index_upsert(
+            agent_id, [{"id": f"ep:{episode_id}", "text": row[2]}]
+        )
+    except BaseException:
+        # The probe has a reader only when the write reaches the queueing below. An
+        # abandoned write — cancellation included — settles it instead of leaving a
+        # token request, its connection and the whole summary alive for nobody.
+        if window_probe is not None:
+            window_probe.cancel()
+            try:
+                await window_probe
+            except BaseException:  # noqa: BLE001 - the write's own error is the one to raise
+                pass
+        raise
     result = {"ok": True, "episode_id": episode_id}
     if future_timestamp and future_mode == "warn":
         result["timestamp_ahead_of_clock"] = future_timestamp

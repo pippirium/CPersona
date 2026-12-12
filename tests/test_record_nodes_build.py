@@ -398,6 +398,48 @@ async def test_an_episode_whose_token_report_fails_is_stored_and_queues_no_nodes
 
 
 @pytest.mark.asyncio
+async def test_cancelling_an_archive_cancels_the_token_probe_it_started(windowed, monkeypatch):
+    """A speculative report has a reader only when the archive reaches its queueing."""
+    embed_started = asyncio.Event()
+    count_started = asyncio.Event()
+    count_cancelled = asyncio.Event()
+    probe_task = None
+
+    async def slow_embed(texts):
+        embed_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("the cancelled embed returned")
+
+    async def slow_count_tokens(texts):
+        nonlocal probe_task
+        probe_task = asyncio.current_task()
+        count_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            count_cancelled.set()
+            raise
+        raise AssertionError("the cancelled token probe returned")
+
+    monkeypatch.setattr(windowed, "embed", slow_embed)
+    monkeypatch.setattr(windowed, "count_tokens", slow_count_tokens)
+    async with _TempDB() as tmp:
+        archive = asyncio.create_task(memory_handlers.do_archive_episode(AGENT, [], summary=_TEXTS["japanese"]))
+        await asyncio.wait_for(embed_started.wait(), RENDEZVOUS_S)
+        await asyncio.wait_for(count_started.wait(), RENDEZVOUS_S)
+
+        archive.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await archive
+
+        assert count_cancelled.is_set()
+        assert probe_task is not None and probe_task.cancelled()
+        db = await database.get_db()
+        assert await db.execute_fetchall("SELECT COUNT(*) FROM episodes") == [(0,)]
+        assert await _node_builds(tmp) == []
+
+
+@pytest.mark.asyncio
 async def test_an_episode_whose_insert_fails_raises_and_leaves_nothing_behind(windowed, monkeypatch, caplog):
     async def refuse(db, row):
         raise RuntimeError("injected insert fault")

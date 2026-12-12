@@ -24,6 +24,16 @@ where the write would start (``session.PREVIEW``), so the answer is the one the
 write's own checks give: whether an added record is new, a duplicate or refused,
 and whether an updated or deleted row is there, the caller's and unlocked. No
 embedding is computed.
+
+A real batch made only of adds can still pay for one embedding request per row.
+When those rows write local blobs, each window of eight adds is first previewed
+through the same store handlers, and only the texts whose own checks answer
+``would_store`` are embedded in one request. The window then runs normally, one
+operation at a time. The write results and rows do not change; the explicit
+tradeoff is that a pause or duplicate created concurrently after the preview can
+already have exposed up to the seven not-yet-stored survivors of that window to
+the embedding backend. A failed multi-text request falls back to the single-text
+request each store already makes.
 """
 
 from __future__ import annotations

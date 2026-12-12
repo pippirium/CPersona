@@ -8,6 +8,7 @@ Thin orchestration shell. Tool implementations live in module siblings:
   - tasks.py              — MemoryTaskQueue + _task_queue singleton
   - vector.py             — _embedding_client singleton + _search_vector (EmbeddingClient from _vendored_mcp_common)
   - memory_handlers.py    — store / recall / recall_with_context / archive_episode
+  - embedding_prefill.py  — the batch route's request-local prefetched vectors
   - admin_handlers.py     — profile / list / delete / update / lock / agent_data / threshold / export / import / merge / queue_status
   - maintenance_handlers.py — check_health / deep_check
 

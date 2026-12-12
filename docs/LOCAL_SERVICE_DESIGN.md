@@ -230,8 +230,17 @@ first is `cpersona import --write`
   the route, so the path is `404` there: a write route on a public address waits
   for the review of the sign-in in 2.7.0a3. Any other method on the route is
   `405`.
-- **Embeddings are computed as each record is written**, as `store` computes
-  them. A record can be found when its request returns, and a sender paces
+- **Embeddings are the write's own, and an all-add batch may batch them.** Before
+  each window of up to eight adds runs, the route previews those adds through the
+  same `store` checks and sends only the texts that answer `would_store` in one
+  embedding request. The window then runs normally: operations are still
+  committed one by one, in order. A duplicate, a rejection, a dry run, an
+  already-paused write, or a batch containing an update or delete does not use
+  the prefill. The explicit tradeoff is a race: a pause or duplicate created
+  concurrently after the preview can mean up to seven not-yet-stored survivors of
+  that window were already sent to the embedding backend. If the multi-text
+  request fails, the stores make the single-text requests they would have made
+  without it. A record can be found when its request returns, and a sender paces
   itself by the size of its batches.
 - **What holds it**: `tests/test_api_v1_batch.py` sends the route to both
   servers as the server builds each.

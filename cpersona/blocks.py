@@ -795,7 +795,7 @@ async def build_blocks(payload: dict) -> str:
     prepared = await prepare_blocks(kind, parent_id, text, node_bounds)
     if prepared is None:
         return "one block, which is the record itself"
-    async with transaction() as db:
+    async with transaction(scope_stats_neutral=True) as db:
         if not await write_blocks(db, prepared):
             return "parent changed during the build, discarded"
     return f"built {len(prepared.spans)} blocks"

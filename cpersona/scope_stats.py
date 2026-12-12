@@ -26,8 +26,9 @@ An entry is served when BOTH hold:
   provably moves neither a ``memories`` or ``episodes`` row count nor a memory's
   ``timestamp``. The recall-count bookkeeping bump is one, which would otherwise
   invalidate the cache on the very recall that filled it — the confidence-on case
-  this cache exists for. The task queue's own commits are another: a store's
-  background work makes them after the store has returned.
+  this cache exists for. The task queue's own commits and its node and block
+  builds are others: a store's background work makes them after the store has
+  returned.
 - the entry is younger than ``SCOPE_STATS_TTL_SECONDS``. This is the honest bound on
   a writer OUTSIDE this process (a second server on the same file, an operator's
   sqlite3): such a write is invisible to the generation counter, so it is seen

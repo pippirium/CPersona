@@ -365,7 +365,7 @@ async def build_nodes(payload: dict) -> str:
     prepared = await prepare_nodes(kind, parent_id, text)
     if prepared is None:
         return "fits the window"
-    async with transaction() as db:
+    async with transaction(scope_stats_neutral=True) as db:
         if not await write_nodes(db, prepared):
             return "parent changed during the build, discarded"
     return f"built {len(prepared.spans)} nodes"

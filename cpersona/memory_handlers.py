@@ -4784,9 +4784,17 @@ async def _search_memories_keyword(
                 # keyword channel cannot use FTS here"; raising instead took the
                 # whole recall down with it. Repair is check_fts_integrity's job.
                 logger.warning("Keyword FTS search unavailable, falling back to LIKE: %s", e)
-                rows = []
+                rows = None
             if rows:
                 return [{"id": r[0], "msg_id": r[1], "content": r[2], "source": r[3], "timestamp": r[4], "_bm25": r[5]} for r in rows]
+            if rows is not None and not extra_terms and "\x00" not in query:
+                # MATCH answered with no row in scope. Every phrase it ORed is cut from
+                # the query, and the trigram index folds ASCII case as LIKE does, so a
+                # row the LIKE pattern below matches holds each phrase and would have
+                # been returned: the scan, which reads every row in scope, can only
+                # find nothing. An extra term adds a pattern of its own, and SQLite
+                # ends a LIKE pattern at a NUL, so either still runs the scan.
+                return []
 
     # Note (bug-085 analysis): unlike vector._search_vector, this LIMIT is NOT a
     # recency scan window — the LIKE predicate filters BEFORE the LIMIT applies,
